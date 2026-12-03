@@ -15,7 +15,11 @@ import {
   type OpenPanelProcesses,
   startOpenPanelProcesses,
 } from './processes/supervisor';
-import { loadOrCreateSecrets, resolveRuntimePaths } from './runtime-paths';
+import {
+  ensureRuntimeExtracted,
+  loadOrCreateSecrets,
+  resolveRuntimePaths,
+} from './runtime-paths';
 import { type ClickHouseHandle, startClickHouse } from './services/clickhouse';
 import { type PostgresHandle, startPostgres } from './services/postgres';
 import { type RedisHandle, startRedis } from './services/redis';
@@ -138,6 +142,9 @@ async function bootStack() {
       bootState.message = msg;
       console.log(`[openpanel-boot] ${msg}`);
     };
+
+    // On first launch, unpack the bundled .tar.gz archives into $ACDE_APP_DATA/.runtime/<buildId>
+    await ensureRuntimeExtracted(paths, update);
 
     // Start PostgreSQL, Redis, ClickHouse in parallel (PG runs Prisma migrations once ready)
     const [pg, rd, ch] = await Promise.all([

@@ -18,6 +18,7 @@ export function resolveBunExecutable(): string {
 }
 
 export interface RuntimePaths {
+  bundleDir: string;
   runtimeDir: string;
   postgresDir: string;
   redisDir: string;
@@ -46,8 +47,26 @@ export function resolveRuntimeDir(): string {
   return candidates[0] ?? path.resolve(THIS_DIR, '../runtime');
 }
 
+function buildPaths(bundleDir: string, runtimeDir: string, dataDir: string, socketsDir: string): RuntimePaths {
+  const openpanelDir = path.join(runtimeDir, 'openpanel');
+  const dashboardDir = path.join(runtimeDir, 'dashboard');
+  return {
+    bundleDir,
+    runtimeDir,
+    postgresDir: path.join(runtimeDir, 'services', 'postgres'),
+    redisDir: path.join(runtimeDir, 'services', 'redis'),
+    clickhouseDir: path.join(runtimeDir, 'services', 'clickhouse'),
+    openpanelDir,
+    dashboardDir,
+    prismaCliDir: path.join(runtimeDir, 'prisma-cli'),
+    op1ScriptPath: path.join(dashboardDir, 'public', 'op1.js'),
+    dataDir,
+    socketsDir,
+  };
+}
+
 export function resolveRuntimePaths(): RuntimePaths {
-  const runtimeDir = resolveRuntimeDir();
+  const bundleDir = resolveRuntimeDir();
   const dataDir =
     process.env.ACDE_APP_DATA ||
     path.join(
@@ -65,20 +84,107 @@ export function resolveRuntimePaths(): RuntimePaths {
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(socketsDir, { recursive: true, mode: 0o700 });
 
-  const openpanelDir = path.join(runtimeDir, 'openpanel');
-  const dashboardDir = path.join(runtimeDir, 'dashboard');
-  return {
-    runtimeDir,
-    postgresDir: path.join(runtimeDir, 'services', 'postgres'),
-    redisDir: path.join(runtimeDir, 'services', 'redis'),
-    clickhouseDir: path.join(runtimeDir, 'services', 'clickhouse'),
-    openpanelDir,
-    dashboardDir,
-    prismaCliDir: path.join(runtimeDir, 'prisma-cli'),
-    op1ScriptPath: path.join(dashboardDir, 'public', 'op1.js'),
-    dataDir,
-    socketsDir,
+  // If bundleDir holds packed .tar.gz archives (acdev 2.0.7 symlink-free layout),
+  // runtimeDir resolves into $ACDE_APP_DATA/.runtime/<buildId> after extraction.
+  const manifestPath = path.join(bundleDir, 'manifest.json');
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as {
+        buildId?: string;
+        format?: string;
+      };
+      if (manifest.format === 'tar.gz' && manifest.buildId) {
+        const extractedRoot = path.join(
+          dataDir,
+          '.runtime',
+          manifest.buildId
+        );
+        return buildPaths(bundleDir, extractedRoot, dataDir, socketsDir);
+      }
+    } catch {
+      // fall back to direct layout
+    }
+  }
+
+  return buildPaths(bundleDir, bundleDir, dataDir, socketsDir);
+}
+
+/**
+ * Extracts bundled `.tar.gz` runtime archives into `$ACDE_APP_DATA/.runtime/<buildId>`
+ * on first launch (idempotent; no-op on subsequent starts or unpacked dev layouts).
+ */
+export async function ensureRuntimeExtracted(
+  paths: RuntimePaths,
+  onStatus?: (msg: string) => void
+): Promise<void> {
+  const manifestPath = path.join(paths.bundleDir, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    return;
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as {
+    buildId?: string;
+    format?: string;
+    archives?: Array<{ file: string; subdir: string }>;
   };
+  if (manifest.format !== 'tar.gz' || !Array.isArray(manifest.archives)) {
+    return;
+  }
+
+  const readyMarker = path.join(paths.runtimeDir, 'extracted.json');
+  if (fs.existsSync(readyMarker)) {
+    return;
+  }
+
+  onStatus?.('首次启动：正在解压随包 PostgreSQL / Redis / ClickHouse 与 OpenPanel 运行时...');
+  const runtimeParent = path.dirname(paths.runtimeDir);
+  fs.mkdirSync(runtimeParent, { recursive: true });
+
+  // Extract into a temporary staging directory first, then atomically rename into place
+  const tmpExtract = `${paths.runtimeDir}.tmp-${process.pid}`;
+  fs.rmSync(tmpExtract, { recursive: true, force: true });
+  fs.mkdirSync(path.join(tmpExtract, 'services'), { recursive: true });
+
+  await Promise.all(
+    manifest.archives.map(async (arc) => {
+      const srcArchive = path.join(paths.bundleDir, arc.file);
+      if (!fs.existsSync(srcArchive)) {
+        throw new Error(`Missing bundled runtime archive: ${srcArchive}`);
+      }
+      const destDir = arc.subdir ? path.join(tmpExtract, arc.subdir) : tmpExtract;
+      fs.mkdirSync(destDir, { recursive: true });
+      const proc = Bun.spawn(['tar', '-xzf', srcArchive, '-C', destDir], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const exitCode = await proc.exited;
+      if (exitCode !== 0) {
+        const errText = proc.stderr
+          ? await new Response(proc.stderr).text()
+          : '';
+        throw new Error(
+          `Failed to extract ${arc.file} (exit ${exitCode}): ${errText}`
+        );
+      }
+    })
+  );
+
+  fs.writeFileSync(
+    path.join(tmpExtract, 'extracted.json'),
+    JSON.stringify({ buildId: manifest.buildId, extractedAt: new Date().toISOString() })
+  );
+  fs.rmSync(paths.runtimeDir, { recursive: true, force: true });
+  fs.renameSync(tmpExtract, paths.runtimeDir);
+
+  // Prune any older extracted runtime versions inside $ACDE_APP_DATA/.runtime
+  try {
+    for (const entry of fs.readdirSync(runtimeParent)) {
+      if (entry !== path.basename(paths.runtimeDir)) {
+        fs.rmSync(path.join(runtimeParent, entry), { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // ignore cleanup failure
+  }
 }
 
 export interface PersistedSecrets {

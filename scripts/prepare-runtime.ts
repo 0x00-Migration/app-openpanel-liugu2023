@@ -113,8 +113,8 @@ async function downloadVerified(art: {
   return dest;
 }
 
-async function prepareServices(): Promise<void> {
-  const svcRoot = path.join(OUT_DIR, 'services');
+async function prepareServices(workRoot: string): Promise<void> {
+  const svcRoot = path.join(workRoot, 'services');
   const pgDir = path.join(svcRoot, 'postgres');
   const rdDir = path.join(svcRoot, 'redis');
   const chDir = path.join(svcRoot, 'clickhouse');
@@ -224,7 +224,7 @@ function ensureUpstreamPresent(): void {
   ]);
 }
 
-function prepareOpenPanelApps(): void {
+function prepareOpenPanelApps(workRoot: string): void {
   ensureUpstreamPresent();
 
   const srcStage = path.join(STAGE_DIR, 'openpanel-src');
@@ -314,8 +314,8 @@ function prepareOpenPanelApps(): void {
     );
   }
 
-  // Copy standalone dashboard output into runtime/dashboard
-  const dashOut = path.join(OUT_DIR, 'dashboard');
+  // Copy standalone dashboard output into workRoot/dashboard
+  const dashOut = path.join(workRoot, 'dashboard');
   fs.rmSync(dashOut, { recursive: true, force: true });
   run(['cp', '-a', path.join(srcStage, 'apps', 'start', '.output'), dashOut]);
 
@@ -340,8 +340,8 @@ function prepareOpenPanelApps(): void {
     { cwd: srcStage }
   );
 
-  // Copy trimmed OpenPanel API + packages into runtime/openpanel
-  const opOut = path.join(OUT_DIR, 'openpanel');
+  // Copy trimmed OpenPanel API + packages into workRoot/openpanel
+  const opOut = path.join(workRoot, 'openpanel');
   fs.rmSync(opOut, { recursive: true, force: true });
   fs.mkdirSync(path.join(opOut, 'apps'), { recursive: true });
   fs.mkdirSync(path.join(opOut, 'tooling'), { recursive: true });
@@ -361,7 +361,7 @@ function prepareOpenPanelApps(): void {
   ]);
 
   // Install standalone Prisma CLI so runtime runs migrations offline with Bun
-  const prismaOut = path.join(OUT_DIR, 'prisma-cli');
+  const prismaOut = path.join(workRoot, 'prisma-cli');
   if (
     !fs.existsSync(
       path.join(prismaOut, 'node_modules', 'prisma', 'build', 'index.js')
@@ -379,35 +379,72 @@ function prepareOpenPanelApps(): void {
   }
 }
 
+function packRuntimeArchives(workRoot: string): void {
+  // acdev 2.0.7 rejects symlinks and dotfiles inside backend.files.
+  // Packing each runtime component into a plain .tar.gz archive keeps runtime/
+  // to 7 regular files (0 symlinks, 0 dotfiles, ~4x smaller) while preserving
+  // every POSIX symlink and exec bit on first launch in $ACDE_APP_DATA.
+  fs.rmSync(OUT_DIR, { recursive: true, force: true });
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+
+  const archives: Array<{ name: string; cwd: string; target: string }> = [
+    { name: 'postgres.tar.gz', cwd: path.join(workRoot, 'services'), target: 'postgres' },
+    { name: 'redis.tar.gz', cwd: path.join(workRoot, 'services'), target: 'redis' },
+    { name: 'clickhouse.tar.gz', cwd: path.join(workRoot, 'services'), target: 'clickhouse' },
+    { name: 'openpanel.tar.gz', cwd: workRoot, target: 'openpanel' },
+    { name: 'dashboard.tar.gz', cwd: workRoot, target: 'dashboard' },
+    { name: 'prisma-cli.tar.gz', cwd: workRoot, target: 'prisma-cli' },
+  ];
+
+  for (const arc of archives) {
+    const dest = path.join(OUT_DIR, arc.name);
+    run(['tar', '-czf', dest, '-C', arc.cwd, arc.target]);
+  }
+}
+
 async function main() {
   if (process.env.SKIP_PREPARE_RUNTIME === '1') {
     console.log('[prepare-runtime] Skipped (SKIP_PREPARE_RUNTIME=1)');
     return;
   }
+  const manifestPath = path.join(OUT_DIR, 'manifest.json');
   if (
     process.env.FORCE_PREPARE_RUNTIME !== '1' &&
-    fs.existsSync(path.join(OUT_DIR, '.ready'))
+    fs.existsSync(manifestPath)
   ) {
     console.log(`[prepare-runtime] Runtime already prepared at ${OUT_DIR}`);
     return;
   }
   console.log(`[prepare-runtime] Building OpenPanel runtime into ${OUT_DIR}`);
-  fs.mkdirSync(OUT_DIR, { recursive: true });
   fs.mkdirSync(STAGE_DIR, { recursive: true });
+  const workRoot = path.join(STAGE_DIR, 'assembled');
+  fs.mkdirSync(workRoot, { recursive: true });
 
   try {
-    await prepareServices();
-    prepareOpenPanelApps();
+    await prepareServices(workRoot);
+    prepareOpenPanelApps(workRoot);
+    packRuntimeArchives(workRoot);
 
+    const buildId = crypto.randomBytes(6).toString('hex');
     fs.writeFileSync(
-      path.join(OUT_DIR, '.ready'),
+      manifestPath,
       JSON.stringify(
         {
+          buildId,
+          format: 'tar.gz',
           builtAt: new Date().toISOString(),
           openpanelVersion: 'v3.32.0',
           postgres: '16.4.0',
           redis: '7.2.5',
           clickhouse: '26.1.3.52',
+          archives: [
+            { file: 'postgres.tar.gz', subdir: 'services' },
+            { file: 'redis.tar.gz', subdir: 'services' },
+            { file: 'clickhouse.tar.gz', subdir: 'services' },
+            { file: 'openpanel.tar.gz', subdir: '' },
+            { file: 'dashboard.tar.gz', subdir: '' },
+            { file: 'prisma-cli.tar.gz', subdir: '' },
+          ],
         },
         null,
         2

@@ -42,7 +42,7 @@
 - `src/testbed.ts`：内置 SDK 测试页（`/testbed`），内嵌官方 `op1.js`（`/_op-sdk/op1.js`），支持自动读取当前登录用户的项目与 `clientId`、上报页面访问、自定义事件、两步漏斗事件、用户画像 `identify` / `increment` 以及实时上报日志。
 - `src/studio.ts` & `src/features/*`：Dopame 扩展工具箱（`/studio`），实现 4 项原项目 UI 未提供的新功能（实时埋点抓包与重放、可视化场景数据模拟器、ClickHouse 只读 SQL 探索器、多格式离线分析报告导出）。
 - `src/actions-api.ts` & `src/dopame-overlay.ts`：提供浮层工具栏（快捷跳转 SDK 测试页与扩展工具箱、应用内打开链接对话框、随包服务健康监控面板）以及 7 个 `acde:actions` 总管调用处理器。
-- `scripts/prepare-runtime.ts`：可复现构建脚本，校验 SHA-256 并下载打包 Linux x86_64 的 PostgreSQL 16.4.0、Redis 7.2.5、ClickHouse 26.1.3.52，应用 `patches/*.patch` 并构建 OpenPanel 后端/前端到 `runtime/`（由 `acde.config.jsonc` 中的 `backend.files: ["runtime"]` 打包进应用）。
+- `scripts/prepare-runtime.ts`：可复现构建脚本，校验 SHA-256 并下载打包 Linux x86_64 的 PostgreSQL 16.4.0、Redis 7.2.5、ClickHouse 26.1.3.52，应用 `patches/*.patch` 并构建 OpenPanel 后端/前端后封装为 6 个常规 `.tar.gz` 归档与 `manifest.json` 写入 `runtime/`（0 符号链接、0 点文件，完全兼容 `acdev 2.0.7` 的 `backend.files` 校验；首次启动时自动并发解压到 `$ACDE_APP_DATA/.runtime/<buildId>/`，后续启动直接复用）。
 
 ## 服务
 
