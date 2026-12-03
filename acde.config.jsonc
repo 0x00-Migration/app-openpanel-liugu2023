@@ -15,9 +15,12 @@
   "requests": [],
   "schemes": [],
   "backend": {
-    "entry": "src/server.ts",
+    "entry": "src/acde-entry.ts",
     "port": 3000,
     "lifetime": "app",
+    "env": {
+      "OPENPANEL_DATA_DIR": "${ACDE_APP_DATA}"
+    },
     "files": ["runtime"]
   },
   "actions": [

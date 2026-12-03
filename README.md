@@ -34,7 +34,8 @@
 
 ### 适配层（`src/` 与 `scripts/`）
 
-- `src/server.ts`：主后端入口（监听 `PORT=3000`，由 Dopame 运行时自动改写为 `$ACDE_APP_SOCKETS/3000.sock`，配置 `lifetime: "app"` 保证刷新、跳转与多窗口复用同一后端），负责：
+- `src/acde-entry.ts`：纯 `acde 2.0` 后端入口（仅导入 `acde:backend`，导出 `{ fetch, shutdown }`，零 `node:*`/`bun:*` 依赖），通过 `spawnWorker` 拉起随包原生可执行程序 `runtime/bun` 运行 `runtime/supervisor.js --stdio-bridge`，并将 HTTP 请求/响应与多条 `Set-Cookie` 经帧化 stdio 复用转发。
+- `src/server.ts`：OpenPanel 进程编排与同源网关（同时支持 `--stdio-bridge` 模式与独立 HTTP 调试模式，由 `prepare-runtime.ts` 打包为 `runtime/supervisor.js`），负责：
   - 首次启动展示实时进度页，后台并行拉起 PostgreSQL、Redis、ClickHouse 与迁移；
   - 同一应用内拉起并守护 `api`、`worker`、`dashboard` 三个 OpenPanel 进程；
   - 同源反向代理（`/_api/*` 含 HTTP 与 `/_api/live/*` WebSocket 转发到 `api`，`/testbed` 提供内置 SDK 测试页，`/studio` 提供扩展工具箱，其余路径转发到 `dashboard` 并自动注入 `/_acde/overlay.js`）；

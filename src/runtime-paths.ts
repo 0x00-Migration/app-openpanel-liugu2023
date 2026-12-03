@@ -6,7 +6,19 @@ import { fileURLToPath } from 'node:url';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
+function readCliFlag(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && idx + 1 < process.argv.length) {
+    return process.argv[idx + 1];
+  }
+  return undefined;
+}
+
 export function resolveBunExecutable(): string {
+  const bundledBun = path.join(resolveRuntimeDir(), 'bun');
+  if (fs.existsSync(bundledBun)) {
+    return bundledBun;
+  }
   if (path.basename(process.execPath).toLowerCase().startsWith('bun')) {
     return process.execPath;
   }
@@ -33,12 +45,22 @@ export interface RuntimePaths {
 
 export function resolveRuntimeDir(): string {
   const candidates = [
+    readCliFlag('--runtime-dir'),
     process.env.OPENPANEL_RUNTIME_DIR,
+    THIS_DIR,
     path.resolve(THIS_DIR, '../runtime'),
     path.resolve(THIS_DIR, 'runtime'),
     path.resolve(process.cwd(), 'runtime'),
   ].filter((p): p is string => Boolean(p));
 
+  for (const dir of candidates) {
+    if (
+      fs.existsSync(path.join(dir, 'manifest.json')) ||
+      fs.existsSync(path.join(dir, 'services', 'postgres'))
+    ) {
+      return dir;
+    }
+  }
   for (const dir of candidates) {
     if (fs.existsSync(dir)) {
       return dir;
@@ -68,7 +90,9 @@ function buildPaths(bundleDir: string, runtimeDir: string, dataDir: string, sock
 export function resolveRuntimePaths(): RuntimePaths {
   const bundleDir = resolveRuntimeDir();
   const dataDir =
+    readCliFlag('--data-dir') ||
     process.env.ACDE_APP_DATA ||
+    process.env.OPENPANEL_DATA_DIR ||
     path.join(
       process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'),
       'acde',

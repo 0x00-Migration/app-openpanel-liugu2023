@@ -400,6 +400,24 @@ function packRuntimeArchives(workRoot: string): void {
     const dest = path.join(OUT_DIR, arc.name);
     run(['tar', '-czf', dest, '-C', arc.cwd, arc.target]);
   }
+
+  // Ship the Linux x86_64 Bun runtime executable (dereferenced regular ELF file,
+  // zero symlinks) plus bundled supervisor.js so acde 2.0's spawnWorker can launch
+  // OpenPanel directly without requiring Bun on the host or importing node:* in acde.
+  const realBun = fs.realpathSync(process.execPath);
+  const destBun = path.join(OUT_DIR, 'bun');
+  fs.copyFileSync(realBun, destBun);
+  fs.chmodSync(destBun, 0o755);
+
+  const supervisorOut = path.join(OUT_DIR, 'supervisor.js');
+  run([
+    process.execPath,
+    'build',
+    '--target=bun',
+    '--outfile',
+    supervisorOut,
+    path.join(REPO_ROOT, 'src', 'server.ts'),
+  ]);
 }
 
 async function main() {
