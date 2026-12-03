@@ -1,8 +1,21 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+export function resolveBunExecutable(): string {
+  if (path.basename(process.execPath).toLowerCase().startsWith('bun')) {
+    return process.execPath;
+  }
+  if (typeof Bun !== 'undefined' && typeof Bun.which === 'function') {
+    const found = Bun.which('bun');
+    if (found) return found;
+  }
+  return 'bun';
+}
 
 export interface RuntimePaths {
   runtimeDir: string;
@@ -20,8 +33,8 @@ export interface RuntimePaths {
 export function resolveRuntimeDir(): string {
   const candidates = [
     process.env.OPENPANEL_RUNTIME_DIR,
-    path.resolve(import.meta.dir, '../runtime'),
-    path.resolve(import.meta.dir, 'runtime'),
+    path.resolve(THIS_DIR, '../runtime'),
+    path.resolve(THIS_DIR, 'runtime'),
     path.resolve(process.cwd(), 'runtime'),
   ].filter((p): p is string => Boolean(p));
 
@@ -30,7 +43,7 @@ export function resolveRuntimeDir(): string {
       return dir;
     }
   }
-  return candidates[0] ?? path.resolve(import.meta.dir, '../runtime');
+  return candidates[0] ?? path.resolve(THIS_DIR, '../runtime');
 }
 
 export function resolveRuntimePaths(): RuntimePaths {
@@ -43,9 +56,11 @@ export function resolveRuntimePaths(): RuntimePaths {
       'apps',
       process.env.ACDE_APP_ID || 'openpanel'
     );
+  const defaultSockBase =
+    os.tmpdir().length > 60 && fs.existsSync('/tmp') ? '/tmp' : os.tmpdir();
   const socketsDir =
     process.env.ACDE_APP_SOCKETS ||
-    path.join(os.tmpdir(), `op-sock-${process.pid}`);
+    path.join(defaultSockBase, `op-s-${process.pid}`);
 
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(socketsDir, { recursive: true, mode: 0o700 });
@@ -100,37 +115,61 @@ export function allocateLoopbackPort(): Promise<number> {
 }
 
 /**
- * Allocates `count` guaranteed-distinct ephemeral loopback ports on 127.0.0.1
- * by holding every temporary listener open until all ports are assigned.
+ * Allocates `count` guaranteed-distinct ephemeral loopback ports on 127.0.0.1.
+ * Runs the temporary net.Server probe in a clean child process without `acde-listen.js`
+ * preload so Dopame OS's in-process `listen()` hook does not rewrite port 0 to `0.sock`.
  */
 export async function allocateDistinctLoopbackPorts(
   count: number
 ): Promise<number[]> {
-  const servers: net.Server[] = [];
-  const ports: number[] = [];
+  const probeCode = `
+const net = require('node:net');
+const count = Number(process.argv[1] || 1);
+(async () => {
+  const servers = [];
+  const ports = [];
   try {
     for (let i = 0; i < count; i++) {
-      const server = net.createServer();
-      server.unref();
-      await new Promise<void>((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(0, '127.0.0.1', () => resolve());
+      const s = net.createServer();
+      await new Promise((res, rej) => {
+        s.once('error', rej);
+        s.listen(0, '127.0.0.1', () => res());
       });
-      const addr = server.address();
-      if (!addr || typeof addr === 'string') {
-        throw new Error('Failed to allocate loopback port');
-      }
-      servers.push(server);
-      ports.push(addr.port);
+      ports.push(s.address().port);
+      servers.push(s);
     }
-    return ports;
+    process.stdout.write(JSON.stringify(ports));
   } finally {
-    await Promise.all(
-      servers.map(
-        (s) => new Promise<void>((resolve) => s.close(() => resolve()))
-      )
+    await Promise.all(servers.map((s) => new Promise((res) => s.close(() => res()))));
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+`;
+  const cleanEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (
+      v !== undefined &&
+      k !== 'ACDE_APP_SOCKETS' &&
+      k !== 'ACDE_APP_CHANNEL' &&
+      k !== 'NODE_OPTIONS' &&
+      k !== 'BUN_OPTIONS'
+    ) {
+      cleanEnv[k] = v;
+    }
+  }
+  const proc = Bun.spawnSync(
+    [resolveBunExecutable(), '-e', probeCode, String(count)],
+    { env: cleanEnv, stdout: 'pipe', stderr: 'pipe' }
+  );
+  if (proc.exitCode !== 0) {
+    throw new Error(
+      `Failed to allocate ${count} loopback ports: ${proc.stderr.toString()}`
     );
   }
+  const ports = JSON.parse(proc.stdout.toString().trim()) as number[];
+  if (!Array.isArray(ports) || ports.length !== count) {
+    throw new Error(`Unexpected port allocation result: ${proc.stdout.toString()}`);
+  }
+  return ports;
 }
 
 export async function waitFor(

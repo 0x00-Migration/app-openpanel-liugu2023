@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import type { Subprocess } from 'bun';
-import { type RuntimePaths, waitFor } from '../runtime-paths';
+import { resolveBunExecutable, type RuntimePaths, waitFor } from '../runtime-paths';
 
 function canConnectUnixSocket(socketPath: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -182,7 +182,7 @@ export async function startPostgres(
   );
   const migrateRes = Bun.spawnSync(
     [
-      process.execPath,
+      resolveBunExecutable(),
       prismaEntry,
       'migrate',
       'deploy',

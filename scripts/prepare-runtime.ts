@@ -19,8 +19,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const REPO_ROOT = path.resolve(import.meta.dir, '..');
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const UPSTREAM_DIR = path.join(REPO_ROOT, 'upstream');
 const PATCHES_DIR = path.join(REPO_ROOT, 'patches');
 const OUT_DIR = path.resolve(
@@ -142,7 +143,19 @@ with tarfile.open(fileobj=io.BytesIO(data), mode='r:xz') as t:
     const tmpRd = path.join(STAGE_DIR, 'redis-extract');
     fs.rmSync(tmpRd, { recursive: true, force: true });
     fs.mkdirSync(tmpRd, { recursive: true });
-    run(['dpkg-deb', '-x', rdDeb, tmpRd]);
+    if (Bun.which('dpkg-deb')) {
+      run(['dpkg-deb', '-x', rdDeb, tmpRd]);
+    } else {
+      // Portable fallback for non-Debian hosts: extract data.tar.* from ar archive
+      run(['ar', 'x', rdDeb], { cwd: tmpRd });
+      const dataTar = fs
+        .readdirSync(tmpRd)
+        .find((f) => f.startsWith('data.tar'));
+      if (!dataTar) {
+        throw new Error('Could not find data.tar.* inside Redis .deb archive');
+      }
+      run(['tar', '-xf', dataTar, '-C', tmpRd], { cwd: tmpRd });
+    }
     fs.copyFileSync(
       path.join(tmpRd, 'usr', 'bin', 'redis-check-rdb'),
       path.join(rdDir, 'redis-server')
@@ -317,11 +330,12 @@ function prepareOpenPanelApps(): void {
   );
 
   // Trim dead files (musl binaries, tests, mock fixtures, and unused web/dev-only packages)
+  // and remove any resulting dangling symlinks so package builders never fail on broken links.
   run(
     [
       'bash',
       '-lc',
-      `find node_modules/.bun -maxdepth 1 \\( -name '*musl*' -o -name 'next@*' -o -name '@next+*' -o -name 'playwright*' -o -name 'wrangler*' -o -name '@cloudflare+*' -o -name 'fumadocs*' -o -name 'vitest*' -o -name '@biomejs+*' -o -name 'typescript@*' -o -name '@esbuild+*' \\) -prune -exec rm -rf {} + || true; rm -rf apps/api/scripts apps/api/e2e; find packages -type f -name '*.test.ts' -delete`,
+      `find node_modules/.bun -maxdepth 1 \\( -name '*musl*' -o -name 'next@*' -o -name '@next+*' -o -name 'playwright*' -o -name 'wrangler*' -o -name '@cloudflare+*' -o -name 'fumadocs*' -o -name 'vitest*' -o -name '@biomejs+*' -o -name 'typescript@*' -o -name '@esbuild+*' \\) -prune -exec rm -rf {} + || true; find node_modules -xtype l -delete || true; rm -rf apps/api/scripts apps/api/e2e; find packages -type f -name '*.test.ts' -delete`,
     ],
     { cwd: srcStage }
   );

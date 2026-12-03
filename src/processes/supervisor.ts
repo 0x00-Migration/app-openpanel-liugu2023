@@ -3,6 +3,7 @@ import type { Subprocess } from 'bun';
 import {
   allocateDistinctLoopbackPorts,
   type PersistedSecrets,
+  resolveBunExecutable,
   type RuntimePaths,
   waitFor,
 } from '../runtime-paths';
@@ -72,14 +73,17 @@ export async function startOpenPanelProcesses(opts: {
   const dashEntry = path.join(paths.dashboardDir, 'server', 'index.mjs');
   const dashCwd = paths.dashboardDir;
 
-  // Strip ACDE_APP_SOCKETS so child processes bind cleanly to their private 127.0.0.1 loopback ports
-  // while the gateway process listens on the app's AF_UNIX socket.
+  // Strip ACDE_APP_SOCKETS and preload options so child processes bind cleanly to their
+  // private 127.0.0.1 loopback ports while the gateway listens on the app's AF_UNIX socket.
   const cleanBaseEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (
       v !== undefined &&
       k !== 'ACDE_APP_SOCKETS' &&
       k !== 'ACDE_APP_CHANNEL' &&
+      k !== 'ACDE_APP_CONTROL' &&
+      k !== 'NODE_OPTIONS' &&
+      k !== 'BUN_OPTIONS' &&
       k !== 'PORT'
     ) {
       cleanBaseEnv[k] = v;
@@ -137,11 +141,13 @@ export async function startOpenPanelProcesses(opts: {
     start();
   };
 
+  const bunExe = resolveBunExecutable();
+
   // 1. Start Worker process first (runs ClickHouse code migrations automatically + consumes events + flushes buffers)
   onStatus?.('Starting OpenPanel worker & ClickHouse migrations...');
   spawnSupervised(
     'worker',
-    [process.execPath, 'run', apiMain],
+    [bunExe, 'run', apiMain],
     apiCwd,
     {
       ...sharedBackendEnv,
@@ -159,7 +165,7 @@ export async function startOpenPanelProcesses(opts: {
   onStatus?.('Starting OpenPanel API server...');
   spawnSupervised(
     'api',
-    [process.execPath, 'run', apiMain],
+    [bunExe, 'run', apiMain],
     apiCwd,
     {
       ...sharedBackendEnv,
@@ -177,7 +183,7 @@ export async function startOpenPanelProcesses(opts: {
   onStatus?.('Starting OpenPanel Dashboard...');
   spawnSupervised(
     'dashboard',
-    [process.execPath, 'run', dashEntry],
+    [bunExe, 'run', dashEntry],
     dashCwd,
     {
       ...cleanBaseEnv,

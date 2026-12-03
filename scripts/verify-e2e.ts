@@ -10,11 +10,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Subprocess } from 'bun';
 
 const PORT = Number(process.env.VERIFY_PORT || 18990);
 const BASE = `http://127.0.0.1:${PORT}`;
-const REPO_ROOT = path.resolve(import.meta.dir, '..');
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER_TS = path.join(REPO_ROOT, 'src', 'server.ts');
 const RUNTIME_DIR =
   process.env.OPENPANEL_RUNTIME_DIR || path.join(REPO_ROOT, 'runtime');
