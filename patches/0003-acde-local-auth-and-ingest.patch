@@ -1,0 +1,36 @@
+diff --git a/packages/core/src/modules/auth/src/cookie-domain.ts b/packages/core/src/modules/auth/src/cookie-domain.ts
+index e61c0ee..364b135 100644
+--- a/packages/core/src/modules/auth/src/cookie-domain.ts
++++ b/packages/core/src/modules/auth/src/cookie-domain.ts
+@@ -40,7 +40,12 @@ export const parseCookieDomain = (config: CoreConfig, url: string) => {
+   const domain = new URL(url);
+   const hostname = domain.hostname;
+ 
+-  if (hostname === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(hostname)) {
++  if (
++    hostname === 'localhost' ||
++    hostname === 'acde.local' ||
++    hostname.endsWith('.local') ||
++    /^\d+\.\d+\.\d+\.\d+$/.test(hostname)
++  ) {
+     return {
+       domain: undefined,
+       secure: domain.protocol === 'https:',
+diff --git a/packages/core/src/modules/ingest/src/client-auth.ts b/packages/core/src/modules/ingest/src/client-auth.ts
+index 46e5d42..a9abb96 100644
+--- a/packages/core/src/modules/ingest/src/client-auth.ts
++++ b/packages/core/src/modules/ingest/src/client-auth.ts
+@@ -241,6 +241,13 @@ export async function validateIngestRequest({
+     return { ok: true, client, secretVerified };
+   }
+ 
++  if (
++    process.env.ALLOW_ACDE_LOCAL_ORIGIN === 'true' &&
++    origin === 'http://acde.local'
++  ) {
++    return { ok: true, client, secretVerified };
++  }
++
+   if (client.project.cors && isOriginAllowed(client.project.cors, origin)) {
+     return { ok: true, client, secretVerified };
+   }

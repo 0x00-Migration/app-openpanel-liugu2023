@@ -1,0 +1,446 @@
+import fs from 'node:fs';
+import { executeAction, exportProjectSnapshot, listUserProjects } from './actions-api';
+import { renderOverlayJs } from './dopame-overlay';
+import {
+  type OpenPanelProcesses,
+  startOpenPanelProcesses,
+} from './processes/supervisor';
+import { loadOrCreateSecrets, resolveRuntimePaths } from './runtime-paths';
+import { type ClickHouseHandle, startClickHouse } from './services/clickhouse';
+import { type PostgresHandle, startPostgres } from './services/postgres';
+import { type RedisHandle, startRedis } from './services/redis';
+import { renderTestbedHtml } from './testbed';
+
+const PORT = Number(process.env.PORT || 3000);
+const PUBLIC_ORIGIN = process.env.OPENPANEL_PUBLIC_ORIGIN || 'http://acde.local';
+const OVERLAY_SCRIPT_TAG = '<script type="module" src="/_acde/overlay.js"></script>';
+
+interface BootState {
+  phase: 'booting' | 'ready' | 'error';
+  message: string;
+  error?: string;
+  startedAt: string;
+  readyAt?: string;
+}
+
+const bootState: BootState = {
+  phase: 'booting',
+  message: '正在启动 OpenPanel 随包服务...',
+  startedAt: new Date().toISOString(),
+};
+
+const paths = resolveRuntimePaths();
+let pgHandle: PostgresHandle | null = null;
+let redisHandle: RedisHandle | null = null;
+let chHandle: ClickHouseHandle | null = null;
+let opProcs: OpenPanelProcesses | null = null;
+let shuttingDown = false;
+
+function getServiceStatus() {
+  return {
+    phase: bootState.phase,
+    message: bootState.message,
+    error: bootState.error,
+    startedAt: bootState.startedAt,
+    readyAt: bootState.readyAt,
+    dataDir: paths.dataDir,
+    socketsDir: paths.socketsDir,
+    services: {
+      postgres: pgHandle
+        ? { status: 'running', pid: pgHandle.pid, transport: 'AF_UNIX (.s.PGSQL.5432)' }
+        : { status: 'starting' },
+      redis: redisHandle
+        ? { status: 'running', pid: redisHandle.pid, transport: 'AF_UNIX (redis.sock)' }
+        : { status: 'starting' },
+      clickhouse: chHandle
+        ? { status: 'running', pid: chHandle.pid, transport: `127.0.0.1:${chHandle.httpPort}` }
+        : { status: 'starting' },
+    },
+    processes: opProcs
+      ? {
+          ...opProcs.getStatus(),
+          apiPort: opProcs.apiPort,
+          workerPort: opProcs.workerPort,
+          dashboardPort: opProcs.dashboardPort,
+        }
+      : { api: 'starting', worker: 'starting', dashboard: 'starting' },
+  };
+}
+
+function renderBootPage(): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>正在启动 OpenPanel...</title>
+  <style>
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center;
+      background: #0b0f17; color: #e6edf7;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    .box {
+      width: min(520px, 90vw); padding: 28px; border-radius: 14px;
+      background: #121826; border: 1px solid #263248;
+    }
+    h1 { margin: 0 0 8px; font-size: 20px; }
+    p { margin: 0 0 14px; color: #93a4bd; font-size: 14px; }
+    .msg { padding: 10px 12px; border-radius: 8px; background: #182132; font-size: 13px; color: #38bdf8; }
+    .err { color: #f87171; white-space: pre-wrap; margin-top: 12px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <main class="box" role="status" aria-live="polite">
+    <h1>OpenPanel 正在启动</h1>
+    <p>首次启动会初始化随包的 PostgreSQL、Redis、ClickHouse 与数据库迁移，完成后自动进入控制台。</p>
+    <div id="status-msg" class="msg">${bootState.message}</div>
+    <div id="err-msg" class="err">${bootState.error ?? ''}</div>
+  </main>
+  <script>
+    async function poll() {
+      try {
+        const res = await fetch('/_acde/status');
+        const data = await res.json();
+        document.getElementById('status-msg').textContent = data.message || data.phase;
+        if (data.error) {
+          document.getElementById('err-msg').textContent = data.error;
+          return;
+        }
+        if (data.phase === 'ready') {
+          window.location.reload();
+          return;
+        }
+      } catch {}
+      setTimeout(poll, 700);
+    }
+    setTimeout(poll, 700);
+  </script>
+</body>
+</html>`;
+}
+
+async function bootStack() {
+  try {
+    const secrets = loadOrCreateSecrets(paths.dataDir);
+    const update = (msg: string) => {
+      bootState.message = msg;
+      console.log(`[openpanel-boot] ${msg}`);
+    };
+
+    // Start PostgreSQL, Redis, ClickHouse in parallel (PG runs Prisma migrations once ready)
+    const [pg, rd, ch] = await Promise.all([
+      startPostgres(paths, update),
+      startRedis(paths, update),
+      startClickHouse(paths, update),
+    ]);
+    pgHandle = pg;
+    redisHandle = rd;
+    chHandle = ch;
+
+    opProcs = await startOpenPanelProcesses({
+      paths,
+      secrets,
+      databaseUrl: pg.databaseUrl,
+      redisUrl: rd.redisUrl,
+      clickhouseUrl: ch.clickhouseUrl,
+      publicOrigin: PUBLIC_ORIGIN,
+      onStatus: update,
+    });
+
+    bootState.phase = 'ready';
+    bootState.message = 'OpenPanel 已就绪';
+    bootState.readyAt = new Date().toISOString();
+    console.log('[openpanel-boot] All services and processes ready.');
+  } catch (err) {
+    const message = err instanceof Error ? err.stack || err.message : String(err);
+    bootState.phase = 'error';
+    bootState.message = '启动失败';
+    bootState.error = message;
+    console.error('[openpanel-boot] Boot failed:', message);
+  }
+}
+
+async function proxyHttpRequest(
+  req: Request,
+  targetUrl: string,
+  opts: { injectOverlay?: boolean } = {}
+): Promise<Response> {
+  const headers = new Headers(req.headers);
+  headers.delete('host');
+  headers.delete('connection');
+  headers.delete('keep-alive');
+  headers.delete('transfer-encoding');
+  // Avoid compressed body when we need to inject the overlay script into HTML
+  if (opts.injectOverlay) {
+    headers.delete('accept-encoding');
+  }
+
+  const method = req.method.toUpperCase();
+  const hasBody = method !== 'GET' && method !== 'HEAD';
+  const upstreamRes = await fetch(targetUrl, {
+    method,
+    headers,
+    body: hasBody ? req.body : undefined,
+    redirect: 'manual',
+  });
+
+  const resHeaders = new Headers(upstreamRes.headers);
+  resHeaders.delete('content-encoding');
+  resHeaders.delete('content-length');
+  resHeaders.delete('transfer-encoding');
+
+  // Rewrite any internal localhost Location redirects back to same-origin paths
+  const location = resHeaders.get('location');
+  if (location && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/.test(location)) {
+    try {
+      const u = new URL(location);
+      resHeaders.set('location', `${u.pathname}${u.search}${u.hash}`);
+    } catch {
+      // keep as-is
+    }
+  }
+
+  const contentType = resHeaders.get('content-type') || '';
+  if (opts.injectOverlay && contentType.includes('text/html')) {
+    let html = await upstreamRes.text();
+    if (!html.includes('/_acde/overlay.js')) {
+      if (html.includes('</body>')) {
+        html = html.replace('</body>', `${OVERLAY_SCRIPT_TAG}</body>`);
+      } else {
+        html += OVERLAY_SCRIPT_TAG;
+      }
+    }
+    return new Response(html, {
+      status: upstreamRes.status,
+      statusText: upstreamRes.statusText,
+      headers: resHeaders,
+    });
+  }
+
+  return new Response(upstreamRes.body, {
+    status: upstreamRes.status,
+    statusText: upstreamRes.statusText,
+    headers: resHeaders,
+  });
+}
+
+interface WsBridgeData {
+  upstreamUrl: string;
+  cookie: string;
+  upstream?: WebSocket;
+  pending: Array<string | ArrayBuffer | Uint8Array>;
+}
+
+const server = Bun.serve<WsBridgeData>({
+  port: PORT,
+  idleTimeout: 120,
+  async fetch(req, srv) {
+    const url = new URL(req.url);
+    const { pathname, search } = url;
+
+    // 1. Always-available Dopame helper endpoints
+    if (pathname === '/_acde/status') {
+      return Response.json(getServiceStatus());
+    }
+    if (pathname === '/_acde/overlay.js') {
+      return new Response(renderOverlayJs(), {
+        headers: {
+          'content-type': 'text/javascript; charset=utf-8',
+          'cache-control': 'no-cache',
+        },
+      });
+    }
+    if (pathname === '/_op-sdk/op1.js') {
+      if (fs.existsSync(paths.op1ScriptPath)) {
+        return new Response(Bun.file(paths.op1ScriptPath), {
+          headers: { 'content-type': 'text/javascript; charset=utf-8' },
+        });
+      }
+      return new Response('// op1.js not found', { status: 404 });
+    }
+
+    // 2. While booting, render friendly progress splash page
+    if (bootState.phase !== 'ready' || !opProcs) {
+      if (pathname.startsWith('/_api/') || pathname.startsWith('/_acde/api/')) {
+        return Response.json(
+          { error: 'OpenPanel is still starting', status: getServiceStatus() },
+          { status: 503 }
+        );
+      }
+      return new Response(renderBootPage(), {
+        status: bootState.phase === 'error' ? 500 : 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }
+
+    // 3. Built-in embedded SDK Test Page
+    if (pathname === '/testbed' || pathname === '/testbed/') {
+      return new Response(renderTestbedHtml(), {
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }
+
+    // 4. Dopame Actions & Helper APIs
+    const cookieHeader = req.headers.get('cookie') || '';
+    const actionCtx = {
+      apiBaseUrl: opProcs.apiBaseUrl,
+      publicOrigin: PUBLIC_ORIGIN,
+      cookieHeader,
+      getServiceStatus,
+    };
+
+    if (pathname === '/_acde/api/projects' && req.method === 'GET') {
+      try {
+        const data = await listUserProjects(actionCtx);
+        return Response.json(data);
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 401 }
+        );
+      }
+    }
+
+    if (pathname.startsWith('/_acde/api/actions/') && req.method === 'POST') {
+      const actionName = decodeURIComponent(
+        pathname.slice('/_acde/api/actions/'.length)
+      );
+      const args = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+      const result = await executeAction(actionName, args, actionCtx);
+      return Response.json(result);
+    }
+
+    if (pathname === '/_acde/api/export' && req.method === 'GET') {
+      try {
+        const projectId = url.searchParams.get('projectId') || undefined;
+        const snapshot = await exportProjectSnapshot(actionCtx, projectId);
+        return Response.json(snapshot);
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 500 }
+        );
+      }
+    }
+
+    // 5. Reverse proxy `/_api/*` (both WebSocket upgrades and HTTP) -> OpenPanel API process
+    if (pathname === '/_api' || pathname.startsWith('/_api/')) {
+      const stripped = pathname.slice('/_api'.length) || '/';
+      const upgradeHeader = req.headers.get('upgrade');
+      if (upgradeHeader && upgradeHeader.toLowerCase() === 'websocket') {
+        const upstreamUrl = `ws://127.0.0.1:${opProcs.apiPort}${stripped}${search}`;
+        const upgraded = srv.upgrade(req, {
+          data: {
+            upstreamUrl,
+            cookie: cookieHeader,
+            pending: [],
+          },
+        });
+        if (upgraded) {
+          return undefined as unknown as Response;
+        }
+        return new Response('WebSocket upgrade failed', { status: 400 });
+      }
+      return await proxyHttpRequest(
+        req,
+        `${opProcs.apiBaseUrl}${stripped}${search}`
+      );
+    }
+
+    // 6. Convenience direct `/track` alias (for SDKs hitting origin root)
+    if (pathname === '/track' || pathname.startsWith('/track/')) {
+      return await proxyHttpRequest(
+        req,
+        `${opProcs.apiBaseUrl}${pathname}${search}`
+      );
+    }
+
+    // 7. Everything else -> OpenPanel Dashboard process (with Dopame overlay script injected)
+    return await proxyHttpRequest(
+      req,
+      `${opProcs.dashboardBaseUrl}${pathname}${search}`,
+      { injectOverlay: true }
+    );
+  },
+  websocket: {
+    open(ws) {
+      const { upstreamUrl, cookie } = ws.data;
+      const upstream = new WebSocket(upstreamUrl, {
+        headers: cookie ? { cookie } : undefined,
+      } as unknown as string[]);
+      ws.data.upstream = upstream;
+
+      upstream.addEventListener('open', () => {
+        for (const msg of ws.data.pending) {
+          upstream.send(msg);
+        }
+        ws.data.pending = [];
+      });
+      upstream.addEventListener('message', (ev) => {
+        try {
+          ws.send(ev.data as string | ArrayBuffer);
+        } catch {
+          // client already closed
+        }
+      });
+      upstream.addEventListener('close', () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      });
+      upstream.addEventListener('error', () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      });
+    },
+    message(ws, msg) {
+      const upstream = ws.data.upstream;
+      if (upstream && upstream.readyState === WebSocket.OPEN) {
+        upstream.send(msg as string | ArrayBuffer);
+      } else {
+        ws.data.pending.push(msg as string | Uint8Array);
+      }
+    },
+    close(ws) {
+      try {
+        ws.data.upstream?.close();
+      } catch {
+        // ignore
+      }
+    },
+  },
+});
+
+console.log(`[openpanel-gateway] Listening on port ${server.port} (origin=${PUBLIC_ORIGIN})`);
+
+// Start the full bundled stack in the background so the window opens immediately
+bootStack();
+
+async function gracefulShutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[openpanel-gateway] Received ${signal}, shutting down all processes and services...`);
+  try {
+    server.stop(true);
+  } catch {
+    // ignore
+  }
+  await Promise.allSettled([
+    opProcs?.stop(),
+  ]);
+  await Promise.allSettled([
+    chHandle?.stop(),
+    pgHandle?.stop(),
+    redisHandle?.stop(),
+  ]);
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => void gracefulShutdown('SIGINT'));

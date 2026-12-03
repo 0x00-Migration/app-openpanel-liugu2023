@@ -1,0 +1,32 @@
+diff --git a/packages/redis/redis.ts b/packages/redis/redis.ts
+index 579beb4..5743498 100644
+--- a/packages/redis/redis.ts
++++ b/packages/redis/redis.ts
+@@ -58,10 +58,23 @@ const createRedisClient = (
+   url: string,
+   overrides: RedisOptions = {}
+ ): ExtendedRedis => {
+-  const client = new Redis(url, {
+-    ...options,
+-    ...overrides,
+-  }) as ExtendedRedis;
++  const unixPath = url.startsWith('unix://')
++    ? url.slice('unix://'.length)
++    : url.startsWith('/')
++      ? url
++      : null;
++  const client = (
++    unixPath
++      ? new Redis({
++          path: unixPath,
++          ...options,
++          ...overrides,
++        })
++      : new Redis(url, {
++          ...options,
++          ...overrides,
++        })
++  ) as ExtendedRedis;
+ 
+   client.on('error', (error) => {
+     console.error(`[${name}] Redis Client Error:`, error);

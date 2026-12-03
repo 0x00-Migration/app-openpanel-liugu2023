@@ -1,0 +1,171 @@
+diff --git a/apps/api/src/main.ts b/apps/api/src/main.ts
+index 2f00b6b..e605407 100644
+--- a/apps/api/src/main.ts
++++ b/apps/api/src/main.ts
+@@ -42,6 +42,7 @@ import {
+   type QueueDefinition,
+   type QueueProducerHandle,
+   queueKey,
++  REDIS_INGEST_QUEUE_KEY,
+   queues,
+   RPC_DEADLINE_MS,
+   rawStderrWrite,
+@@ -235,10 +236,114 @@ function warnOnUnhandledSchedulers(schedulerIds: string[]): void {
+   }
+ }
+ 
++/**
++ * Redis-backed events consumer used when KAFKA_BROKERS is unset (single-box
++ * Dopame OS packaging without Redpanda). Runs every payload through the same
++ * incoming-event handler and durability window, then triggers a debounced flush.
++ */
++async function startRedisEventsConsumer(
++  deps: AppDeps
++): Promise<KafkaConsumerHandle> {
++  enableEventsHeartbeat();
++  markEventsActivity();
++
++  const reader = getRedisQueue().duplicate();
++  reader.on('error', (err) => {
++    logger.warn({ err }, 'redis events consumer connection error');
++  });
++  const handleEvent = createIncomingEventHandler(deps, {
++    checkNotificationRulesForEvent,
++  });
++
++  let stopping = false;
++  let offset = 0;
++  let flushTimer: ReturnType<typeof setTimeout> | null = null;
++
++  const scheduleFastFlush = () => {
++    if (flushTimer) {
++      return;
++    }
++    flushTimer = setTimeout(() => {
++      flushTimer = null;
++      Promise.allSettled([
++        deps.buffers.event.tryFlush({ trigger: 'ingest' }),
++        deps.buffers.session.tryFlush({ trigger: 'ingest' }),
++        deps.buffers.profile.tryFlush({ trigger: 'ingest' }),
++      ]).catch(() => undefined);
++    }, 300);
++  };
++
++  const loopPromise = (async () => {
++    while (!stopping) {
++      markEventsActivity();
++      let first: [string, string] | null = null;
++      try {
++        first = await reader.blpop(REDIS_INGEST_QUEUE_KEY, 1);
++      } catch (err) {
++        if (stopping) {
++          break;
++        }
++        logger.warn({ err }, 'redis events consumer blpop failed');
++        await new Promise((resolve) => setTimeout(resolve, 250));
++        continue;
++      }
++      if (!first) {
++        continue;
++      }
++      const rawItems = [first[1]];
++      for (let i = 0; i < 49; i++) {
++        const next = await reader.lpop(REDIS_INGEST_QUEUE_KEY).catch(() => null);
++        if (!next) {
++          break;
++        }
++        rawItems.push(next);
++      }
++      const waitUntilDurable = deps.buffers.event.openDurabilityWindow();
++      for (const raw of rawItems) {
++        offset += 1;
++        try {
++          const payload = JSON.parse(raw);
++          await handleEvent(payload, { partition: 0, offset: String(offset) });
++        } catch (err) {
++          logger.error({ err, offset }, 'redis events consumer failed to handle event');
++        }
++      }
++      await waitUntilDurable().catch((err) => {
++        logger.error({ err }, 'redis events consumer durability flush failed');
++      });
++      scheduleFastFlush();
++    }
++  })();
++
++  logger.info({ key: REDIS_INGEST_QUEUE_KEY }, 'Redis events consumer started');
++
++  return {
++    stopConsuming: async () => {
++      stopping = true;
++      if (flushTimer) {
++        clearTimeout(flushTimer);
++        flushTimer = null;
++      }
++      await loopPromise;
++    },
++    stop: async () => {
++      stopping = true;
++      try {
++        reader.disconnect();
++      } catch {
++        // ignore
++      }
++    },
++  };
++}
++
+ /** The Kafka events consumer. */
+ async function startIngestConsumer(
+   deps: AppDeps
+ ): Promise<KafkaConsumerHandle> {
++  if (config.core.kafka.brokers.length === 0) {
++    return await startRedisEventsConsumer(deps);
++  }
+   assertKafkaConfigured(config.core.kafka);
+   enableEventsHeartbeat();
+ 
+diff --git a/packages/core/src/index.ts b/packages/core/src/index.ts
+index 1779b1d..f5cf128 100644
+--- a/packages/core/src/index.ts
++++ b/packages/core/src/index.ts
+@@ -232,6 +232,7 @@ export {
+   kafkaLogger,
+   produceDeadLetterEvent,
+   produceIncomingEvent,
++  REDIS_INGEST_QUEUE_KEY,
+   sampleConsumerGroupLag,
+ } from './modules/ingest/src/kafka';
+ export { explainInsight } from './modules/insight/insight.service';
+diff --git a/packages/core/src/modules/ingest/src/kafka.ts b/packages/core/src/modules/ingest/src/kafka.ts
+index 4d90cf1..5c1cf05 100644
+--- a/packages/core/src/modules/ingest/src/kafka.ts
++++ b/packages/core/src/modules/ingest/src/kafka.ts
+@@ -10,6 +10,7 @@ import {
+   logLevel,
+   type Producer,
+ } from 'kafkajs';
++import { getRedisQueue } from '@openpanel/redis';
+ import type { CoreConfig, KafkaConfig } from '../../../config';
+ import { createLogger, type ILogger } from '../../../pino-logger';
+ // One definition, not two: the consumer already declares the dead-letter
+@@ -33,6 +34,8 @@ import {
+ 
+ export type { Admin, EachBatchPayload, KafkaMessage } from 'kafkajs';
+ 
++export const REDIS_INGEST_QUEUE_KEY = 'openpanel:ingest:events';
++
+ // Approx size of one event payload (observed range ~0.9–1.3 KiB).
+ // We size fetch knobs in messages and convert to bytes via this constant.
+ const KAFKA_BYTES_PER_MESSAGE = 1024;
+@@ -213,6 +216,10 @@ export const produceIncomingEvent = async (
+   payload: IncomingEventPayload,
+   partitionKey: string
+ ): Promise<void> => {
++  if (config.kafka.brokers.length === 0) {
++    await getRedisQueue().rpush(REDIS_INGEST_QUEUE_KEY, JSON.stringify(payload));
++    return;
++  }
+   const message: OutgoingMessage = {
+     key: Buffer.from(partitionKey),
+     value: Buffer.from(JSON.stringify(payload)),
