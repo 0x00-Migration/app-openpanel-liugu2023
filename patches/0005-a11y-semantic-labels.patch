@@ -1,0 +1,109 @@
+diff --git a/apps/start/src/components/report/sidebar/ReportSeries.tsx b/apps/start/src/components/report/sidebar/ReportSeries.tsx
+index 521df19..f1e4a9f 100644
+--- a/apps/start/src/components/report/sidebar/ReportSeries.tsx
++++ b/apps/start/src/components/report/sidebar/ReportSeries.tsx
+@@ -105,7 +105,12 @@ function SortableReportSeriesItem({
+         index={index}
+         isSelectManyEvents={isSelectManyEvents}
+         renderDragHandle={(index) => (
+-          <button className="cursor-grab active:cursor-grabbing" {...listeners}>
++          <button
++            aria-label={'Reorder step ' + (alphabetIds[index] ?? index + 1)}
++            className="cursor-grab active:cursor-grabbing"
++            type="button"
++            {...listeners}
++          >
+             <ColorSquare className="relative">
+               <HandIcon className="absolute inset-1 size-3 scale-50 opacity-0 transition-all group-hover:scale-100 group-hover:opacity-100" />
+               <span className="block transition-all group-hover:scale-0 group-hover:opacity-0">
+diff --git a/apps/start/src/components/sidebar.tsx b/apps/start/src/components/sidebar.tsx
+index 64d48c0..ab3e193 100644
+--- a/apps/start/src/components/sidebar.tsx
++++ b/apps/start/src/components/sidebar.tsx
+@@ -89,6 +89,8 @@ export function SidebarContainer({
+   return (
+     <>
+       <button
++        aria-hidden={!active}
++        aria-label="Close navigation menu"
+         className={cn(
+           'fixed top-0 right-0 bottom-0 left-0 z-40 backdrop-blur-sm transition-opacity',
+           active
+@@ -96,6 +98,7 @@ export function SidebarContainer({
+             : 'pointer-events-none opacity-0'
+         )}
+         onClick={() => setActive(false)}
++        tabIndex={active ? 0 : -1}
+         type="button"
+       />
+       <div
+@@ -107,6 +110,7 @@ export function SidebarContainer({
+       >
+         <div className="absolute -right-12 flex h-16 items-center lg:hidden">
+           <Button
++            aria-label={active ? 'Close navigation menu' : 'Open navigation menu'}
+             onClick={() => setActive((p) => !p)}
+             size="icon"
+             variant={'outline'}
+@@ -115,7 +119,7 @@ export function SidebarContainer({
+           </Button>
+         </div>
+         <div className="flex h-16 shrink-0 items-center gap-2 px-3">
+-          <Link to="/">
++          <Link aria-label="OpenPanel Home" to="/">
+             <LogoSquare className="max-h-8" />
+           </Link>
+           <ProjectSelector
+diff --git a/apps/start/src/components/ui/data-table/data-table.tsx b/apps/start/src/components/ui/data-table/data-table.tsx
+index d0f115f..672880b 100644
+--- a/apps/start/src/components/ui/data-table/data-table.tsx
++++ b/apps/start/src/components/ui/data-table/data-table.tsx
+@@ -94,12 +94,37 @@ export function DataTable<TData>({
+                 </TableCell>
+               </TableRow>
+             ) : table.getRowModel().rows?.length ? (
+-              table.getRowModel().rows.map((row) => (
++              table.getRowModel().rows.map((row) => {
++                const orig = (row.original ?? {}) as Record<string, unknown>;
++                const rowTitle = [
++                  orig.firstName,
++                  orig.lastName,
++                ]
++                  .filter((v): v is string => typeof v === 'string' && v.length > 0)
++                  .join(' ') ||
++                  (typeof orig.email === 'string' && orig.email) ||
++                  (typeof orig.name === 'string' && orig.name) ||
++                  (typeof orig.id === 'string' && orig.id) ||
++                  undefined;
++                return (
+                 <TableRow
++                  aria-label={onRowClick && rowTitle ? 'Open ' + rowTitle : undefined}
+                   className={onRowClick ? 'cursor-pointer' : undefined}
+                   data-state={row.getIsSelected() && 'selected'}
+                   key={row.id}
+                   onClick={onRowClick ? () => onRowClick(row) : undefined}
++                  onKeyDown={
++                    onRowClick
++                      ? (e) => {
++                          if (e.key === 'Enter' || e.key === ' ') {
++                            e.preventDefault();
++                            onRowClick(row);
++                          }
++                        }
++                      : undefined
++                  }
++                  role={onRowClick ? 'button' : undefined}
++                  tabIndex={onRowClick ? 0 : undefined}
+                 >
+                   {row.getVisibleCells().map((cell) => (
+                     <TableCell
+@@ -124,7 +149,8 @@ export function DataTable<TData>({
+                     </TableCell>
+                   ))}
+                 </TableRow>
+-              ))
++                );
++              })
+             ) : (
+               <TableRow>
+                 <TableCell colSpan={table.getAllColumns().length}>

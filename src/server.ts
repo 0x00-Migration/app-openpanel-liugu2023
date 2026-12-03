@@ -1,6 +1,16 @@
 import fs from 'node:fs';
 import { executeAction, exportProjectSnapshot, listUserProjects } from './actions-api';
 import { renderOverlayJs } from './dopame-overlay';
+import { runDemoSeeder, type SeedPreset } from './features/demo-seeder';
+import {
+  clearTrackCaptures,
+  extractTrackSummary,
+  listTrackCaptures,
+  recordTrackCapture,
+  replayTrackCapture,
+} from './features/event-inspector';
+import { exportEventsCsv, exportProfilesCsv } from './features/exporter';
+import { getSqlTemplates, runReadOnlySql } from './features/sql-playground';
 import {
   type OpenPanelProcesses,
   startOpenPanelProcesses,
@@ -9,6 +19,7 @@ import { loadOrCreateSecrets, resolveRuntimePaths } from './runtime-paths';
 import { type ClickHouseHandle, startClickHouse } from './services/clickhouse';
 import { type PostgresHandle, startPostgres } from './services/postgres';
 import { type RedisHandle, startRedis } from './services/redis';
+import { renderStudioHtml } from './studio';
 import { renderTestbedHtml } from './testbed';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -161,6 +172,75 @@ async function bootStack() {
   }
 }
 
+async function proxyTrackWithCapture(
+  req: Request,
+  targetUrl: string,
+  displayPath: string
+): Promise<Response> {
+  const startedAt = performance.now();
+  const headers = new Headers(req.headers);
+  headers.delete('host');
+  headers.delete('connection');
+  headers.delete('keep-alive');
+  headers.delete('transfer-encoding');
+
+  const method = req.method.toUpperCase();
+  const hasBody = method !== 'GET' && method !== 'HEAD';
+  const rawBodyText = hasBody ? await req.text() : '';
+  let parsedReq: unknown = rawBodyText;
+  if (rawBodyText) {
+    try {
+      parsedReq = JSON.parse(rawBodyText);
+    } catch {
+      // keep raw text
+    }
+  }
+
+  const upstreamRes = await fetch(targetUrl, {
+    method,
+    headers,
+    body: hasBody ? rawBodyText : undefined,
+    redirect: 'manual',
+  });
+  const durationMs = Math.round(performance.now() - startedAt);
+  const respText = await upstreamRes.text();
+  let parsedResp: unknown = respText;
+  try {
+    parsedResp = JSON.parse(respText);
+  } catch {
+    // keep raw text
+  }
+
+  const summary = extractTrackSummary(parsedReq);
+  recordTrackCapture({
+    method,
+    path: displayPath,
+    clientId:
+      req.headers.get('openpanel-client-id') ||
+      req.headers.get('mixan-client-id') ||
+      '',
+    origin: req.headers.get('origin') || PUBLIC_ORIGIN,
+    eventType: summary.eventType,
+    eventName: summary.eventName,
+    profileId: summary.profileId,
+    status: upstreamRes.status,
+    durationMs,
+    requestBody: parsedReq,
+    responseBody: parsedResp,
+    error: upstreamRes.ok ? undefined : respText.slice(0, 300),
+  });
+
+  const resHeaders = new Headers(upstreamRes.headers);
+  resHeaders.delete('content-encoding');
+  resHeaders.delete('content-length');
+  resHeaders.delete('transfer-encoding');
+  return new Response(respText, {
+    status: upstreamRes.status,
+    statusText: upstreamRes.statusText,
+    headers: resHeaders,
+  });
+}
+
 async function proxyHttpRequest(
   req: Request,
   targetUrl: string,
@@ -274,14 +354,19 @@ const server = Bun.serve<WsBridgeData>({
       });
     }
 
-    // 3. Built-in embedded SDK Test Page
+    // 3. Built-in embedded SDK Test Page & Dopame Studio Toolbox
     if (pathname === '/testbed' || pathname === '/testbed/') {
       return new Response(renderTestbedHtml(), {
         headers: { 'content-type': 'text/html; charset=utf-8' },
       });
     }
+    if (pathname === '/studio' || pathname === '/studio/') {
+      return new Response(renderStudioHtml(), {
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }
 
-    // 4. Dopame Actions & Helper APIs
+    // 4. Dopame Actions & New Feature APIs
     const cookieHeader = req.headers.get('cookie') || '';
     const actionCtx = {
       apiBaseUrl: opProcs.apiBaseUrl,
@@ -298,6 +383,154 @@ const server = Bun.serve<WsBridgeData>({
         return Response.json(
           { error: err instanceof Error ? err.message : String(err) },
           { status: 401 }
+        );
+      }
+    }
+
+    // Feature 1: Live Event Inspector & Replay
+    if (pathname === '/_acde/api/inspector' && req.method === 'GET') {
+      const statusParam = url.searchParams.get('status');
+      const status =
+        statusParam === 'ok' || statusParam === 'error' ? statusParam : undefined;
+      const searchStr = url.searchParams.get('search') || undefined;
+      return Response.json({
+        captures: listTrackCaptures({ status, search: searchStr }),
+      });
+    }
+    if (pathname === '/_acde/api/inspector' && req.method === 'DELETE') {
+      return Response.json(clearTrackCaptures());
+    }
+    if (
+      pathname.startsWith('/_acde/api/inspector/') &&
+      pathname.endsWith('/replay') &&
+      req.method === 'POST'
+    ) {
+      const id = decodeURIComponent(
+        pathname.slice('/_acde/api/inspector/'.length, -'/replay'.length)
+      );
+      try {
+        const replayed = await replayTrackCapture(
+          id,
+          opProcs.apiBaseUrl,
+          PUBLIC_ORIGIN
+        );
+        return Response.json(replayed);
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 404 }
+        );
+      }
+    }
+
+    // Feature 2: Visual Demo Journey Seeder
+    if (pathname === '/_acde/api/seeder' && req.method === 'POST') {
+      try {
+        const body = (await req.json()) as {
+          clientId?: string;
+          preset?: SeedPreset;
+          userCount?: number;
+          conversionRate?: number;
+          customSteps?: string[];
+        };
+        if (!body.clientId) {
+          return Response.json({ error: 'clientId is required' }, { status: 400 });
+        }
+        const result = await runDemoSeeder(
+          {
+            clientId: body.clientId,
+            preset:
+              body.preset === 'saas' || body.preset === 'custom'
+                ? body.preset
+                : 'ecommerce',
+            userCount: Number(body.userCount ?? 10),
+            conversionRate: Number(body.conversionRate ?? 0.7),
+            customSteps: Array.isArray(body.customSteps) ? body.customSteps : undefined,
+          },
+          opProcs.apiBaseUrl,
+          PUBLIC_ORIGIN
+        );
+        return Response.json(result);
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 500 }
+        );
+      }
+    }
+
+    // Feature 3: ClickHouse Read-Only SQL Playground
+    if (pathname === '/_acde/api/sql/templates' && req.method === 'GET') {
+      const projectId = url.searchParams.get('projectId') || '';
+      return Response.json({ templates: getSqlTemplates(projectId) });
+    }
+    if (pathname === '/_acde/api/sql/query' && req.method === 'POST') {
+      if (!chHandle) {
+        return Response.json({ error: 'ClickHouse not ready' }, { status: 503 });
+      }
+      try {
+        const body = (await req.json()) as { sql?: string };
+        const result = await runReadOnlySql(
+          chHandle.clickhouseUrl,
+          String(body.sql ?? '')
+        );
+        return Response.json(result);
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 400 }
+        );
+      }
+    }
+
+    // Feature 4: Multi-Format Offline Analytics Exporter (CSV & JSON)
+    if (pathname === '/_acde/api/export/events.csv' && req.method === 'GET') {
+      if (!chHandle) {
+        return Response.json({ error: 'ClickHouse not ready' }, { status: 503 });
+      }
+      try {
+        const projectId = url.searchParams.get('projectId');
+        const resolvedId =
+          projectId || (await listUserProjects(actionCtx)).projects[0]?.id;
+        if (!resolvedId) {
+          return Response.json({ error: 'No project found' }, { status: 404 });
+        }
+        const csv = await exportEventsCsv(chHandle.clickhouseUrl, resolvedId);
+        return new Response(csv, {
+          headers: {
+            'content-type': 'text/csv; charset=utf-8',
+            'content-disposition': `attachment; filename="${resolvedId}-events.csv"`,
+          },
+        });
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 500 }
+        );
+      }
+    }
+    if (pathname === '/_acde/api/export/profiles.csv' && req.method === 'GET') {
+      if (!chHandle) {
+        return Response.json({ error: 'ClickHouse not ready' }, { status: 503 });
+      }
+      try {
+        const projectId = url.searchParams.get('projectId');
+        const resolvedId =
+          projectId || (await listUserProjects(actionCtx)).projects[0]?.id;
+        if (!resolvedId) {
+          return Response.json({ error: 'No project found' }, { status: 404 });
+        }
+        const csv = await exportProfilesCsv(chHandle.clickhouseUrl, resolvedId);
+        return new Response(csv, {
+          headers: {
+            'content-type': 'text/csv; charset=utf-8',
+            'content-disposition': `attachment; filename="${resolvedId}-profiles.csv"`,
+          },
+        });
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          { status: 500 }
         );
       }
     }
@@ -342,6 +575,13 @@ const server = Bun.serve<WsBridgeData>({
         }
         return new Response('WebSocket upgrade failed', { status: 400 });
       }
+      if (stripped === '/track' && req.method.toUpperCase() === 'POST') {
+        return await proxyTrackWithCapture(
+          req,
+          `${opProcs.apiBaseUrl}${stripped}${search}`,
+          '/_api/track'
+        );
+      }
       return await proxyHttpRequest(
         req,
         `${opProcs.apiBaseUrl}${stripped}${search}`
@@ -350,6 +590,13 @@ const server = Bun.serve<WsBridgeData>({
 
     // 6. Convenience direct `/track` alias (for SDKs hitting origin root)
     if (pathname === '/track' || pathname.startsWith('/track/')) {
+      if (pathname === '/track' && req.method.toUpperCase() === 'POST') {
+        return await proxyTrackWithCapture(
+          req,
+          `${opProcs.apiBaseUrl}${pathname}${search}`,
+          '/track'
+        );
+      }
       return await proxyHttpRequest(
         req,
         `${opProcs.apiBaseUrl}${pathname}${search}`

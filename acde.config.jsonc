@@ -22,6 +22,32 @@
   },
   "actions": [
     {
+      "name": "register_account",
+      "description": "注册一个新的 OpenPanel 账号并自动登录当前窗口（若该邮箱已注册则尝试使用给定密码直接登录），返回登录状态与用户信息。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "email": { "type": "string", "description": "登录邮箱" },
+          "password": { "type": "string", "description": "密码（至少 8 位）" },
+          "firstName": { "type": "string", "description": "名，默认 OpenPanel" },
+          "lastName": { "type": "string", "description": "姓，默认 User" }
+        },
+        "required": ["email", "password"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "signedIn": { "type": "boolean" },
+          "mode": { "type": "string" },
+          "email": { "type": "string" },
+          "userId": { "type": "string" }
+        }
+      },
+      "annotations": {
+        "destructive": false
+      }
+    },
+    {
       "name": "list_projects",
       "description": "列出当前已登录账号下的所有组织和 OpenPanel 项目，返回 projectId、名称、类型及客户端 clientId。",
       "inputSchema": {
@@ -42,13 +68,14 @@
     },
     {
       "name": "create_project",
-      "description": "在指定（或当前默认）组织下创建一个新的 OpenPanel 项目，并返回新项目的 projectId、clientId 和 dashboardPath。",
+      "description": "在指定（或当前默认，首次使用时自动创建工作区）组织下创建一个新的 OpenPanel 项目，并返回 projectId、organizationId、clientId 与 dashboardPath。",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "name": { "type": "string", "description": "项目名称" },
+          "name": { "type": "string", "description": "项目名称（至少 3 个字符）" },
+          "organization": { "type": "string", "description": "可选，首次建项目时创建的新组织名称" },
           "domain": { "type": "string", "description": "站点域名，例如 http://acde.local 或 example.com" },
-          "organizationId": { "type": "string", "description": "可选，组织 ID；留空则使用第一个组织" },
+          "organizationId": { "type": "string", "description": "可选，已有组织 ID；留空则使用第一个组织" },
           "type": { "type": "string", "enum": ["website", "app", "backend"], "description": "项目类型，默认 website" }
         },
         "required": ["name"]
@@ -68,15 +95,15 @@
     },
     {
       "name": "track_test_event",
-      "description": "通过 OpenPanel 真实的事件采集接口 (/track) 向指定项目上报一条 track 事件或 identify 用户画像事件，可用于测试实时面板、漏斗与用户画像。",
+      "description": "通过 OpenPanel 真实的事件采集接口 (/track) 向指定项目上报一条 track 事件或 identify 用户画像事件，可用于验证实时面板、漏斗与用户画像。",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "clientId": { "type": "string", "description": "项目的客户端 clientId（可选；若提供 projectId 则自动查询）" },
+          "clientId": { "type": "string", "description": "项目的客户端 clientId（可选；若提供 projectId 或已登录则自动查询）" },
           "projectId": { "type": "string", "description": "项目 ID（可选，未传 clientId 时用于查找）" },
           "type": { "type": "string", "enum": ["track", "identify"], "description": "事件类型：track 或 identify，默认 track" },
-          "name": { "type": "string", "description": "track 事件名，例如 screen_view、signup_started、purchase" },
-          "profileId": { "type": "string", "description": "用户画像 ID，例如 user_001" },
+          "name": { "type": "string", "description": "track 事件名，例如 screen_view、view_product、checkout_completed" },
+          "profileId": { "type": "string", "description": "用户画像 ID，例如 user_alice_001" },
           "firstName": { "type": "string", "description": "identify 时的名" },
           "lastName": { "type": "string", "description": "identify 时的姓" },
           "email": { "type": "string", "description": "identify 时的邮箱" },
@@ -120,7 +147,7 @@
     },
     {
       "name": "create_funnel_report",
-      "description": "在指定项目中创建一个多步（默认两步）漏斗报表并保存到 OpenPanel，返回报表 ID、打开路径和漏斗转化统计。",
+      "description": "在指定项目中创建一个多步（默认两步）漏斗报表并保存到 OpenPanel，返回报表 ID、打开路径以及实时计算出的各步人数与转化率。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -129,7 +156,7 @@
           "steps": {
             "type": "array",
             "items": { "type": "string" },
-            "description": "漏斗步骤事件名列表（至少两步），例如 [\"view_product\", \"checkout\"]"
+            "description": "漏斗步骤事件名列表（至少两步），例如 [\"view_product\", \"checkout_completed\"]"
           },
           "range": { "type": "string", "description": "时间范围，默认 7d" }
         },
@@ -139,8 +166,11 @@
         "type": "object",
         "properties": {
           "reportId": { "type": "string" },
+          "dashboardId": { "type": "string" },
+          "projectId": { "type": "string" },
           "reportPath": { "type": "string" },
-          "steps": { "type": "array" }
+          "steps": { "type": "array" },
+          "funnelSummary": { "type": "array" }
         }
       },
       "annotations": {
@@ -149,7 +179,7 @@
     },
     {
       "name": "get_user_profile",
-      "description": "查看指定项目中某个用户的完整画像（属性、最近事件），或不传 profileId 时列出该项目已识别的用户列表。",
+      "description": "查看指定项目中某个用户的完整画像（属性、指标、页面路径），或不传 profileId 时列出该项目已识别的用户列表。",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -162,7 +192,8 @@
         "properties": {
           "projectId": { "type": "string" },
           "profile": { "type": "object" },
-          "profiles": { "type": "array" }
+          "profiles": { "type": "array" },
+          "profilePath": { "type": "string" }
         }
       },
       "annotations": {

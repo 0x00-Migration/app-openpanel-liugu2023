@@ -6,7 +6,7 @@ export function renderOverlayJs(): string {
   window.__OPENPANEL_DOPAME_OVERLAY__ = true;
 
   // 1. Register Dopame OS 总管 AI actions (acde:actions)
-  const ACTION_NAMES = [
+  const BACKEND_ACTIONS = [
     'list_projects',
     'create_project',
     'track_test_event',
@@ -19,12 +19,90 @@ export function renderOverlayJs(): string {
     const mod = await import('acde:actions');
     const actionsApi = mod?.actions ?? mod?.default;
     if (actionsApi && typeof actionsApi.handle === 'function') {
-      for (const actionName of ACTION_NAMES) {
+      // register_account runs directly in the page so better-auth sets the session cookie on http://acde.local
+      actionsApi.handle('register_account', async (args, call) => {
+        const email = typeof args?.email === 'string' ? args.email.trim() : '';
+        const password = typeof args?.password === 'string' ? args.password : '';
+        const firstName =
+          typeof args?.firstName === 'string' && args.firstName.trim()
+            ? args.firstName.trim()
+            : 'OpenPanel';
+        const lastName =
+          typeof args?.lastName === 'string' && args.lastName.trim()
+            ? args.lastName.trim()
+            : 'User';
+        if (!email || password.length < 8) {
+          return {
+            error: {
+              code: 'bad_args',
+              message: 'email is required and password must be at least 8 characters',
+            },
+          };
+        }
+        try {
+          const signUpRes = await fetch('/_api/api/auth/sign-up/email', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            credentials: 'include',
+            signal: call?.signal,
+            body: JSON.stringify({
+              email,
+              password,
+              name: firstName + ' ' + lastName,
+              firstName,
+              lastName,
+            }),
+          });
+          if (signUpRes.ok) {
+            const data = await signUpRes.json().catch(() => ({}));
+            return {
+              ok: true,
+              output: {
+                signedIn: true,
+                mode: 'sign_up',
+                email,
+                userId: data?.user?.id ?? '',
+              },
+            };
+          }
+          // Fallback to sign-in when the account already exists
+          const signInRes = await fetch('/_api/api/auth/sign-in/email', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            credentials: 'include',
+            signal: call?.signal,
+            body: JSON.stringify({ email, password }),
+          });
+          const data = await signInRes.json().catch(() => ({}));
+          if (!signInRes.ok) {
+            return {
+              error: {
+                code: 'auth_failed',
+                message: JSON.stringify(data || 'Sign up and sign in failed'),
+              },
+            };
+          }
+          return {
+            ok: true,
+            output: {
+              signedIn: true,
+              mode: 'sign_in',
+              email,
+              userId: data?.user?.id ?? '',
+            },
+          };
+        } catch (err) {
+          return { error: { code: 'network_error', message: err?.message || String(err) } };
+        }
+      });
+
+      for (const actionName of BACKEND_ACTIONS) {
         actionsApi.handle(actionName, async (args, call) => {
           try {
             const res = await fetch('/_acde/api/actions/' + encodeURIComponent(actionName), {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
+              credentials: 'include',
               body: JSON.stringify(args ?? {}),
               signal: call?.signal,
             });
@@ -154,10 +232,16 @@ export function renderOverlayJs(): string {
     bar.setAttribute('aria-label', 'Dopame 工具栏');
 
     const onTestbed = window.location.pathname.startsWith('/testbed');
+    const onStudio = window.location.pathname.startsWith('/studio');
     const navLink = document.createElement('a');
     navLink.href = onTestbed ? '/' : '/testbed';
     navLink.textContent = onTestbed ? '返回控制台' : 'SDK 测试页';
     navLink.setAttribute('aria-label', onTestbed ? '返回 OpenPanel 控制台' : '打开内嵌 SDK 测试页');
+
+    const studioLink = document.createElement('a');
+    studioLink.href = onStudio ? '/' : '/studio';
+    studioLink.textContent = onStudio ? '返回控制台' : '扩展工具箱';
+    studioLink.setAttribute('aria-label', onStudio ? '返回 OpenPanel 控制台' : '打开 Dopame 扩展工具箱（抓包重放、数据模拟、SQL 探索、多格式导出）');
 
     const openLinkBtn = document.createElement('button');
     openLinkBtn.type = 'button';
@@ -171,7 +255,7 @@ export function renderOverlayJs(): string {
     statusBtn.setAttribute('aria-label', '查看随包服务状态与导出数据');
     statusBtn.addEventListener('click', showStatusDialog);
 
-    bar.append(navLink, openLinkBtn, statusBtn);
+    bar.append(navLink, studioLink, openLinkBtn, statusBtn);
     document.body.appendChild(bar);
   }
 

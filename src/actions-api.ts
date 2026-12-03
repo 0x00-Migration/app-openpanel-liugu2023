@@ -215,7 +215,10 @@ export async function executeAction(
               ctx.apiBaseUrl,
               'onboarding.project',
               {
-                organization: 'My Workspace',
+                organization:
+                  typeof args.organization === 'string' && args.organization.trim()
+                    ? args.organization.trim()
+                    : 'My Workspace',
                 project: projectName,
                 domain,
                 cors: [ctx.publicOrigin, new URL(domain).origin],
@@ -456,6 +459,29 @@ export async function executeAction(
           ctx.cookieHeader
         );
 
+        // Compute live funnel step counts to return directly to the caller
+        let funnelSummary: Array<{ step: string; count: number; percent: number }> = [];
+        try {
+          const funnelData = await callTrpcQuery<{
+            current?: Array<{
+              steps?: Array<{ event?: { name?: string }; count?: number; percent?: number }>;
+            }>;
+          }>(
+            ctx.apiBaseUrl,
+            'chart.funnel',
+            { ...reportPayload, projectId: proj.id },
+            ctx.cookieHeader
+          );
+          const primary = funnelData?.current?.[0]?.steps ?? [];
+          funnelSummary = primary.map((s, idx) => ({
+            step: s.event?.name ?? steps[idx] ?? `Step ${idx + 1}`,
+            count: Number(s.count ?? 0),
+            percent: Number(s.percent ?? 0),
+          }));
+        } catch {
+          funnelSummary = [];
+        }
+
         return {
           ok: true,
           output: {
@@ -464,6 +490,7 @@ export async function executeAction(
             projectId: proj.id,
             reportPath: `/${proj.organizationId}/${proj.id}/reports/${saved.id}`,
             steps,
+            funnelSummary,
           },
         };
       }
@@ -500,7 +527,8 @@ export async function executeAction(
             ok: true,
             output: {
               projectId: proj.id,
-              profile,
+              profile: profile ?? {},
+              profiles: profile ? [profile] : [],
               metrics,
               activity,
               profilePath: `/${proj.organizationId}/${proj.id}/profiles/${encodeURIComponent(profileId)}`,
@@ -519,7 +547,9 @@ export async function executeAction(
           ok: true,
           output: {
             projectId: proj.id,
+            profile: {},
             profiles,
+            profilePath: `/${proj.organizationId}/${proj.id}/profiles/identified`,
           },
         };
       }

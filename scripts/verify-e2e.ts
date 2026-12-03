@@ -360,10 +360,79 @@ async function main() {
       `Profile lookup failed: ${profRes.text}`
     );
 
-    console.log('\n=== PHASE 6: EXPORT SNAPSHOT ===');
+    console.log('\n=== PHASE 6: NEW FEATURES (STUDIO / INSPECTOR / SEEDER / SQL / EXPORT) ===');
+    const studioRes = await req('GET', '/studio');
+    assert(studioRes.status === 200 && studioRes.text.includes('Dopame 扩展工具箱'), `GET /studio failed (${studioRes.status})`);
+
+    // Direct /_api/track call to exercise Live Event Inspector capture + replay
+    const directTrack = await req(
+      'POST',
+      '/_api/track',
+      {
+        type: 'track',
+        payload: {
+          name: 'inspector_probe',
+          profileId: 'user_alice_001',
+          properties: { __path: '/probe', tag: 'live-capture' },
+        },
+      },
+      {
+        origin: 'http://acde.local',
+        'openpanel-client-id': clientId,
+        'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36',
+      }
+    );
+    assert(directTrack.status === 200, `direct /_api/track failed: ${directTrack.status} ${directTrack.text}`);
+
+    const inspList = await req('GET', '/_acde/api/inspector?search=inspector_probe');
+    const inspData = JSON.parse(inspList.text);
+    console.log('FEATURE 1 Inspector captures:', inspData.captures.length);
+    assert(inspList.status === 200 && inspData.captures.length >= 1, inspList.text);
+    const replayRes = await req(
+      'POST',
+      `/_acde/api/inspector/${encodeURIComponent(inspData.captures[0].id)}/replay`,
+      {}
+    );
+    const replayData = JSON.parse(replayRes.text);
+    console.log('FEATURE 1 Replay status:', replayData.status, replayData.path);
+    assert(replayRes.status === 200 && replayData.status === 200, replayRes.text);
+
+    // Feature 2: Visual Demo Journey Seeder
+    const seedRes = await req('POST', '/_acde/api/seeder', {
+      clientId,
+      preset: 'ecommerce',
+      userCount: 5,
+      conversionRate: 0.8,
+    });
+    const seedData = JSON.parse(seedRes.text);
+    console.log('FEATURE 2 Seeder:', JSON.stringify({ users: seedData.usersCreated, events: seedData.eventsSent, stepCounts: seedData.stepCounts }));
+    assert(seedRes.status === 200 && seedData.usersCreated === 5 && seedData.eventsSent > 10, seedRes.text);
+
+    // Wait briefly for seeded events to flush into ClickHouse
+    await Bun.sleep(2000);
+
+    // Feature 3: ClickHouse Read-Only SQL Playground (SELECT succeeds, DROP blocked)
+    const sqlOk = await req('POST', '/_acde/api/sql/query', {
+      sql: `SELECT name, count() AS cnt FROM events WHERE project_id = '${projectId}' GROUP BY name ORDER BY cnt DESC LIMIT 10`,
+    });
+    const sqlOkData = JSON.parse(sqlOk.text);
+    console.log('FEATURE 3 SQL SELECT rows:', sqlOkData.rowCount, 'elapsedMs:', sqlOkData.elapsedMs);
+    assert(sqlOk.status === 200 && sqlOkData.rowCount >= 3, sqlOk.text);
+
+    const sqlBlocked = await req('POST', '/_acde/api/sql/query', {
+      sql: 'DROP TABLE events',
+    });
+    console.log('FEATURE 3 SQL DROP blocked status:', sqlBlocked.status);
+    assert(sqlBlocked.status === 400, `Expected DROP to be blocked with 400, got ${sqlBlocked.status}`);
+
+    // Feature 4: Multi-Format Offline Exports (CSV + JSON)
+    const evCsv = await req('GET', `/_acde/api/export/events.csv?projectId=${projectId}`);
+    const profCsv = await req('GET', `/_acde/api/export/profiles.csv?projectId=${projectId}`);
     const expRes = await req('GET', `/_acde/api/export?projectId=${projectId}`);
-    console.log(`GET /_acde/api/export -> ${expRes.status} (len=${expRes.text.length})`);
-    assert(expRes.status === 200 && expRes.text.includes('alice@example.com'), expRes.text);
+    console.log(`FEATURE 4 Exports -> events.csv=${evCsv.text.length}B, profiles.csv=${profCsv.text.length}B, report.json=${expRes.text.length}B`);
+    assert(evCsv.status === 200 && evCsv.text.includes('view_product'), evCsv.text.slice(0, 300));
+    assert(profCsv.status === 200 && profCsv.text.includes('alice@example.com'), profCsv.text.slice(0, 300));
+    assert(expRes.status === 200 && expRes.text.includes('alice@example.com'), expRes.text.slice(0, 300));
 
     console.log('\n=== PHASE 7: RESTART & DATA PERSISTENCE CHECK ===');
     proc.kill('SIGTERM');

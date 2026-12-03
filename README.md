@@ -28,15 +28,20 @@
    - 原因：Dopame OS 运行时基于 Bun，默认不含独立 Node.js 运行时；上游 Dashboard 写死 Nitro `node-server` preset。
    - 改动：允许通过环境变量 `NITRO_PRESET=bun` 构建可直接由 Bun 运行的 TanStack Start 独立服务端产物。
 
+5. **`patches/0005-a11y-semantic-labels.patch`**（`apps/start/src/components/ui/data-table/data-table.tsx`、`apps/start/src/components/sidebar.tsx`、`apps/start/src/components/report/sidebar/ReportSeries.tsx`）
+   - 原因：Dopame OS 总管 AI 仅依赖页面无障碍语义树（角色与可读名称）操作元素，上游的数据表格可点击行（如用户画像列表行）仅在 `<tr>` 上绑 `onClick`、缺少按钮角色与名称，部分图标/遮罩按钮也未写 `aria-label`。
+   - 改动：为可点击数据行补充 `role="button"`、`tabIndex={0}`、键盘 Enter/Space 触发与含姓名/邮箱/ID 的 `aria-label`；为侧边栏遮罩与菜单切换按钮、报表步骤拖拽按钮补全无障碍标签。
+
 ### 适配层（`src/` 与 `scripts/`）
 
-- `src/server.ts`：主后端入口（监听 `PORT=3000`，由 Dopame 运行时自动改写为 `$ACDE_APP_SOCKETS/3000.sock`），负责：
+- `src/server.ts`：主后端入口（监听 `PORT=3000`，由 Dopame 运行时自动改写为 `$ACDE_APP_SOCKETS/3000.sock`，配置 `lifetime: "app"` 保证刷新、跳转与多窗口复用同一后端），负责：
   - 首次启动展示实时进度页，后台并行拉起 PostgreSQL、Redis、ClickHouse 与迁移；
   - 同一应用内拉起并守护 `api`、`worker`、`dashboard` 三个 OpenPanel 进程；
-  - 同源反向代理（`/_api/*` 含 HTTP 与 `/_api/live/*` WebSocket 转发到 `api`，`/testbed` 提供内置 SDK 测试页，其余路径转发到 `dashboard` 并自动注入 `/_acde/overlay.js`）；
+  - 同源反向代理（`/_api/*` 含 HTTP 与 `/_api/live/*` WebSocket 转发到 `api`，`/testbed` 提供内置 SDK 测试页，`/studio` 提供扩展工具箱，其余路径转发到 `dashboard` 并自动注入 `/_acde/overlay.js`）；
   - 收到 `SIGTERM`/`SIGINT` 时优雅停止所有子进程与随包数据库服务。
 - `src/testbed.ts`：内置 SDK 测试页（`/testbed`），内嵌官方 `op1.js`（`/_op-sdk/op1.js`），支持自动读取当前登录用户的项目与 `clientId`、上报页面访问、自定义事件、两步漏斗事件、用户画像 `identify` / `increment` 以及实时上报日志。
-- `src/actions-api.ts` & `src/dopame-overlay.ts`：提供 Dopame 工具栏（快速切换 SDK 测试页、应用内打开链接对话框、随包服务状态检查与分析快照导出）以及 `acde:actions` 总管调用桥接。
+- `src/studio.ts` & `src/features/*`：Dopame 扩展工具箱（`/studio`），实现 4 项原项目 UI 未提供的新功能（实时埋点抓包与重放、可视化场景数据模拟器、ClickHouse 只读 SQL 探索器、多格式离线分析报告导出）。
+- `src/actions-api.ts` & `src/dopame-overlay.ts`：提供浮层工具栏（快捷跳转 SDK 测试页与扩展工具箱、应用内打开链接对话框、随包服务健康监控面板）以及 7 个 `acde:actions` 总管调用处理器。
 - `scripts/prepare-runtime.ts`：可复现构建脚本，校验 SHA-256 并下载打包 Linux x86_64 的 PostgreSQL 16.4.0、Redis 7.2.5、ClickHouse 26.1.3.52，应用 `patches/*.patch` 并构建 OpenPanel 后端/前端到 `runtime/`（由 `acde.config.jsonc` 中的 `backend.files: ["runtime"]` 打包进应用）。
 
 ## 服务
@@ -103,30 +108,39 @@ acdev build
 
 ## 新功能
 
-1. **内置交互式 SDK 测试与事件调试台（`/testbed`）**
-   - 用途：内嵌 OpenPanel 官方 `op1.js` SDK，自动读取当前登录账号下的项目与 `clientId`，支持一键发送页面访问、自定义属性事件、两步漏斗完整旅程、用户 `identify` 与数值属性 `increment`，并实时打印采集接口返回结果与直达实时/漏斗/画像页面的快捷入口。
-   - 验证步骤：点击右下角 Dopame 工具栏「SDK 测试页」→ 选择项目 → 依次点击各按钮 → 观察实时日志返回 `OK 200` 并点击顶部导航前往实时面板/漏斗/画像验证数据入库。
+以下 4 项均为原项目网页端未提供、面向产品分析与埋点调试的新增功能，全部整合在 **「扩展工具箱」**（右下角 Dopame 工具栏点击「扩展工具箱」或访问 `/studio`）：
 
-2. **应用内链接打开器（适配无地址栏桌面窗口）**
-   - 用途：Dopame 应用窗口无浏览器地址栏；提供「打开链接」对话框并拦截同源 `window.open`，可直接粘贴打开分享报表链接（`/share/...`）、实时页或测试页。
-   - 验证步骤：点击右下角工具栏「打开链接」→ 输入 `/testbed` 或某条分享链接 → 点击「前往」→ 页面在当前窗口内直接跳转。
+1. **实时埋点抓包与重放调试器（Live Event Inspector & Replay）**
+   - 用途：网关层实时截获最近 200 条发往 `/_api/track` 与 `/track` 的原始埋点请求，记录 HTTP 状态码、处理耗时（ms）、事件类型/名称、完整 JSON 请求与响应体及被拒原因（如 CORS/过滤校验失败），支持按关键字或状态筛选以及**一键重放（Replay）**任意历史请求。
+   - 验证步骤：先在 `/testbed` 上报一条事件 → 打开「扩展工具箱」第 1 个标签页「实时埋点抓包与重放」→ 列表中可见刚才的事件状态与耗时 → 点「查看详情」查看原始请求/响应 JSON → 点「重放」后列表中出现一条新的 `200` `/track (replay)` 记录。
 
-3. **随包服务监控面板与分析快照本地导出（支持 `acde:fs`）**
-   - 用途：一键查看 PostgreSQL（AF_UNIX）、Redis（AF_UNIX）、ClickHouse（127.0.0.1 动态端口）及 `api`/`worker`/`dashboard` 三进程的实时健康状态，并将当前项目的实时数据与用户画像导出为 JSON 快照（在 Dopame OS 下优先通过 `acde:fs` 写入 `private/`，浏览器环境下自动触发下载）。
-   - 验证步骤：点击右下角工具栏「服务状态」→ 查看全部 6 个服务/进程状态为 `running` → 点击「导出分析快照 (JSON)」→ 确认提示导出成功且文件内容包含项目、实时事件与画像数据。
+2. **可视化场景数据模拟器（Demo Journey Seeder）**
+   - 用途：原项目仅提供开发者 CLI（`bun run seed`），装好应用时图表和画像均为空。本功能支持在界面内选择业务场景预设（电商三步漏斗、SaaS 四步漏斗或自定义多步漏斗）、设置模拟用户数（1–50）与单步转化率，通过真实 `/track → Redis → worker → ClickHouse` 管线批量写入带属性的访客画像与多步漏斗事件。
+   - 验证步骤：打开「扩展工具箱」第 2 个标签页「可视化场景数据模拟器」→ 选择电商预设、用户数 10、转化率 70% → 点击「一键生成模拟旅程数据」→ 页面提示生成 10 个画像与对应事件数 → 返回控制台的实时面板、漏斗与用户画像页，立即可见真实转化阶梯与多位已识别用户。
+
+3. **ClickHouse 只读 SQL 探索器（SQL Playground）**
+   - 用途：原项目自托管端没有内置 ClickHouse 查询台，排查底层表数据需要连终端。本功能直接向随包 ClickHouse `openpanel` 库执行受 `readonly=1` 与写入关键字黑名单双重保护的只读 SQL 查询（支持 `SELECT` / `WITH` / `SHOW` / `DESCRIBE`），内置 5 个常用分析模板（事件 TOP、最近明细、用户画像、两步漏斗、表体积诊断），支持表格渲染与结果一键导出 CSV。
+   - 验证步骤：打开「扩展工具箱」第 3 个标签页「ClickHouse SQL 探索器」→ 点击预设模板「事件 TOP 统计」→ 点击「执行查询 (SELECT)」→ 表格展示实时统计结果与查询耗时；尝试执行 `DROP TABLE events` 会被只读保护拦截报错；点击「导出结果为 CSV」可导出查询结果。
+
+4. **多格式离线分析报告导出（CSV / JSON + `acde:fs`）**
+   - 用途：一键将当前项目的事件明细（`events.csv`）、用户画像列表（`profiles.csv`）以及含实时数据与服务状态的综合报告（`report.json`）导出为离线文件；在 Dopame OS 环境下优先通过 `acde:fs` 写入应用私有目录 `private/`，浏览器环境下自动触发下载，并在界面即时预览内容。
+   - 验证步骤：打开「扩展工具箱」第 4 个标签页「多格式离线报告导出」→ 分别点击「导出事件明细 (events.csv)」「导出用户画像 (profiles.csv)」「导出完整分析报告 (report.json)」→ 下方预览区展示真实表头/数据并提示已保存至 `private/`（或触发下载）。
+
+> 此外，应用还在右下角工具栏提供「打开链接」（无地址栏窗口跳转分享链接）与「服务状态」（查看随包 PostgreSQL/Redis/ClickHouse 与三进程健康状态）两项基础适配工具。
 
 ## 总管
 
 - **总管能操作**：
-  - 内置测试页（`/testbed`）及注入的 Dopame 工具栏、打开链接对话框、服务状态对话框全部使用原生 `<button>`、`<a>`、`<input>`、`<select>`、`<label>` 与明确中文 `aria-label`、`role="dialog"`、`role="status"`、`role="log"`；
-  - OpenPanel 控制台本身基于 Radix UI，具备完整可访问角色与名称。
-- **总管能调用**（已在 `acde.config.jsonc` 的 `actions` 中声明并在 `/_acde/overlay.js` 通过 `acde:actions` 注册处理函数）：
-  1. `list_projects`（只读）：列出当前已登录账号下的组织、项目及 `clientId`。
-  2. `create_project`：在当前组织（或新组织）下创建项目并返回 `projectId`、`clientId`、`dashboardPath`。
-  3. `track_test_event`：向指定项目通过真实 `/track` 接口上报 `track` 或 `identify` 事件。
-  4. `get_realtime_stats`（只读）：查询指定项目的实时在线人数、最近事件与活跃会话。
-  5. `create_funnel_report`：创建并保存一个多步（如两步）漏斗报表，返回 `reportId` 与打开路径。
-  6. `get_user_profile`（只读）：查看指定 `profileId` 的完整画像与指标，或不传 `profileId` 时列出已识别用户列表。
+  - 通过 `patches/0005-a11y-semantic-labels.patch` 为 OpenPanel 控制台的可点击表格行（用户画像列表等）补齐 `role="button"`、`tabIndex`、键盘操作与包含姓名/邮箱的 `aria-label`，并为侧边栏菜单/遮罩按钮及漏斗步骤拖拽按钮补全可读标签；
+  - 内置 SDK 测试页（`/testbed`）、扩展工具箱（`/studio`）及浮层工具栏/对话框全部采用原生 `<button>`、`<a>`、`<input>`、`<select>`、`<label>`、`role="tab"`/`tabpanel`/`dialog`/`status`/`log` 与清晰中文 `aria-label`。
+- **总管能调用**（已在 `acde.config.jsonc` 的 `actions` 中按 `acdev 2.0.7` Schema 声明，并在 `/_acde/overlay.js` 通过 `acde:actions` 登记 7 个处理函数，覆盖全部 4 条核心功能）：
+  1. `register_account`：在当前窗口内注册新账号并自动登录（已存在则自动登录），写入同源 Session Cookie 并返回登录态与用户 ID。
+  2. `list_projects`（只读）：列出当前已登录账号下的组织、项目及 `clientId`。
+  3. `create_project`：在当前组织（首次使用自动新建组织）下创建项目并返回 `projectId`、`organizationId`、`clientId`、`dashboardPath`。
+  4. `track_test_event`：向指定项目通过真实 `/track` 接口上报 `track` 或 `identify` 事件。
+  5. `get_realtime_stats`（只读）：查询指定项目的实时在线人数、最近事件与活跃会话。
+  6. `create_funnel_report`：创建并保存多步（如两步）漏斗报表，同时计算并返回各步骤人数与转化率（`funnelSummary`）及打开路径。
+  7. `get_user_profile`（只读）：查看指定 `profileId` 的完整画像、指标与页面路径，或不传 `profileId` 时列出已识别用户列表。
 
 ## 已知差异与说明
 
