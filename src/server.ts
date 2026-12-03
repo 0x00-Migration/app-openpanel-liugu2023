@@ -82,6 +82,46 @@ function getServiceStatus() {
   };
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function tryParseJson(text: string): unknown {
+  if (!text) return '';
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function stripProxyRequestHeaders(
+  incoming: Headers,
+  stripAcceptEncoding = false
+): Headers {
+  const headers = new Headers(incoming);
+  headers.delete('host');
+  headers.delete('connection');
+  headers.delete('keep-alive');
+  headers.delete('transfer-encoding');
+  if (stripAcceptEncoding) {
+    headers.delete('accept-encoding');
+  }
+  return headers;
+}
+
+function stripProxyResponseHeaders(upstream: Headers): Headers {
+  const headers = new Headers(upstream);
+  headers.delete('content-encoding');
+  headers.delete('content-length');
+  headers.delete('transfer-encoding');
+  return headers;
+}
+
 function renderBootPage(): string {
   return `<!doctype html>
 <html lang="zh-CN">
@@ -109,8 +149,8 @@ function renderBootPage(): string {
   <main class="box" role="status" aria-live="polite">
     <h1>OpenPanel 正在启动</h1>
     <p>首次启动会初始化随包的 PostgreSQL、Redis、ClickHouse 与数据库迁移，完成后自动进入控制台。</p>
-    <div id="status-msg" class="msg">${bootState.message}</div>
-    <div id="err-msg" class="err">${bootState.error ?? ''}</div>
+    <div id="status-msg" class="msg">${escapeHtml(bootState.message)}</div>
+    <div id="err-msg" class="err">${escapeHtml(bootState.error ?? '')}</div>
   </main>
   <script>
     async function poll() {
@@ -146,15 +186,13 @@ async function bootStack() {
     // On first launch, unpack the bundled .tar.gz archives into $ACDE_APP_DATA/.runtime/<buildId>
     await ensureRuntimeExtracted(paths, update);
 
-    // Start PostgreSQL, Redis, ClickHouse in parallel (PG runs Prisma migrations once ready)
+    // Start PostgreSQL, Redis, ClickHouse in parallel (assign each handle immediately
+    // so partial boot failures still clean up on shutdown)
     const [pg, rd, ch] = await Promise.all([
-      startPostgres(paths, update),
-      startRedis(paths, update),
-      startClickHouse(paths, update),
+      startPostgres(paths, update).then((h) => (pgHandle = h)),
+      startRedis(paths, update).then((h) => (redisHandle = h)),
+      startClickHouse(paths, update).then((h) => (chHandle = h)),
     ]);
-    pgHandle = pg;
-    redisHandle = rd;
-    chHandle = ch;
 
     opProcs = await startOpenPanelProcesses({
       paths,
@@ -185,23 +223,12 @@ async function proxyTrackWithCapture(
   displayPath: string
 ): Promise<Response> {
   const startedAt = performance.now();
-  const headers = new Headers(req.headers);
-  headers.delete('host');
-  headers.delete('connection');
-  headers.delete('keep-alive');
-  headers.delete('transfer-encoding');
+  const headers = stripProxyRequestHeaders(req.headers);
 
   const method = req.method.toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';
   const rawBodyText = hasBody ? await req.text() : '';
-  let parsedReq: unknown = rawBodyText;
-  if (rawBodyText) {
-    try {
-      parsedReq = JSON.parse(rawBodyText);
-    } catch {
-      // keep raw text
-    }
-  }
+  const parsedReq = tryParseJson(rawBodyText);
 
   const upstreamRes = await fetch(targetUrl, {
     method,
@@ -211,12 +238,7 @@ async function proxyTrackWithCapture(
   });
   const durationMs = Math.round(performance.now() - startedAt);
   const respText = await upstreamRes.text();
-  let parsedResp: unknown = respText;
-  try {
-    parsedResp = JSON.parse(respText);
-  } catch {
-    // keep raw text
-  }
+  const parsedResp = tryParseJson(respText);
 
   const summary = extractTrackSummary(parsedReq);
   recordTrackCapture({
@@ -237,14 +259,10 @@ async function proxyTrackWithCapture(
     error: upstreamRes.ok ? undefined : respText.slice(0, 300),
   });
 
-  const resHeaders = new Headers(upstreamRes.headers);
-  resHeaders.delete('content-encoding');
-  resHeaders.delete('content-length');
-  resHeaders.delete('transfer-encoding');
   return new Response(respText, {
     status: upstreamRes.status,
     statusText: upstreamRes.statusText,
-    headers: resHeaders,
+    headers: stripProxyResponseHeaders(upstreamRes.headers),
   });
 }
 
@@ -253,15 +271,8 @@ async function proxyHttpRequest(
   targetUrl: string,
   opts: { injectOverlay?: boolean } = {}
 ): Promise<Response> {
-  const headers = new Headers(req.headers);
-  headers.delete('host');
-  headers.delete('connection');
-  headers.delete('keep-alive');
-  headers.delete('transfer-encoding');
   // Avoid compressed body when we need to inject the overlay script into HTML
-  if (opts.injectOverlay) {
-    headers.delete('accept-encoding');
-  }
+  const headers = stripProxyRequestHeaders(req.headers, Boolean(opts.injectOverlay));
 
   const method = req.method.toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';
@@ -272,10 +283,7 @@ async function proxyHttpRequest(
     redirect: 'manual',
   });
 
-  const resHeaders = new Headers(upstreamRes.headers);
-  resHeaders.delete('content-encoding');
-  resHeaders.delete('content-length');
-  resHeaders.delete('transfer-encoding');
+  const resHeaders = stripProxyResponseHeaders(upstreamRes.headers);
 
   // Rewrite any internal localhost Location redirects back to same-origin paths
   const location = resHeaders.get('location');
@@ -312,12 +320,6 @@ async function proxyHttpRequest(
   });
 }
 
-const STDIO_BRIDGE_MODE = process.argv.includes('--stdio-bridge');
-if (STDIO_BRIDGE_MODE) {
-  // Keep stdout exclusively for framed ACDE_RES protocol lines
-  console.log = (...args: unknown[]) => console.error(...args);
-}
-
 interface WsBridgeData {
   upstreamUrl: string;
   cookie: string;
@@ -325,33 +327,33 @@ interface WsBridgeData {
   pending: Array<string | ArrayBuffer | Uint8Array>;
 }
 
-async function handleHttpRequest(
-  req: Request,
-  srv?: { upgrade: (req: Request, opts: { data: WsBridgeData }) => boolean }
-): Promise<Response> {
-  const url = new URL(req.url);
-  const { pathname, search } = url;
+const server = Bun.serve<WsBridgeData>({
+  port: PORT,
+  idleTimeout: 120,
+  async fetch(req, srv) {
+    const url = new URL(req.url);
+    const { pathname, search } = url;
 
-  // 1. Always-available Dopame helper endpoints
-  if (pathname === '/_acde/status') {
-    return Response.json(getServiceStatus());
-  }
-  if (pathname === '/_acde/overlay.js') {
-    return new Response(renderOverlayJs(), {
-      headers: {
-        'content-type': 'text/javascript; charset=utf-8',
-        'cache-control': 'no-cache',
-      },
-    });
-  }
-  if (pathname === '/_op-sdk/op1.js') {
-    if (fs.existsSync(paths.op1ScriptPath)) {
-      return new Response(Bun.file(paths.op1ScriptPath), {
-        headers: { 'content-type': 'text/javascript; charset=utf-8' },
+    // 1. Always-available Dopame helper endpoints
+    if (pathname === '/_acde/status') {
+      return Response.json(getServiceStatus());
+    }
+    if (pathname === '/_acde/overlay.js') {
+      return new Response(renderOverlayJs(), {
+        headers: {
+          'content-type': 'text/javascript; charset=utf-8',
+          'cache-control': 'no-cache',
+        },
       });
     }
-    return new Response('// op1.js not found', { status: 404 });
-  }
+    if (pathname === '/_op-sdk/op1.js') {
+      if (fs.existsSync(paths.op1ScriptPath)) {
+        return new Response(Bun.file(paths.op1ScriptPath), {
+          headers: { 'content-type': 'text/javascript; charset=utf-8' },
+        });
+      }
+      return new Response('// op1.js not found', { status: 404 });
+    }
 
     // 2. While booting, render friendly progress splash page
     if (bootState.phase !== 'ready' || !opProcs) {
@@ -497,47 +499,30 @@ async function handleHttpRequest(
     }
 
     // Feature 4: Multi-Format Offline Analytics Exporter (CSV & JSON)
-    if (pathname === '/_acde/api/export/events.csv' && req.method === 'GET') {
+    const csvExporters: Record<
+      string,
+      { suffix: string; run: (chUrl: string, projectId: string) => Promise<string> }
+    > = {
+      '/_acde/api/export/events.csv': { suffix: 'events', run: exportEventsCsv },
+      '/_acde/api/export/profiles.csv': { suffix: 'profiles', run: exportProfilesCsv },
+    };
+    const csvExporter = req.method === 'GET' ? csvExporters[pathname] : undefined;
+    if (csvExporter) {
       if (!chHandle) {
         return Response.json({ error: 'ClickHouse not ready' }, { status: 503 });
       }
       try {
-        const projectId = url.searchParams.get('projectId');
         const resolvedId =
-          projectId || (await listUserProjects(actionCtx)).projects[0]?.id;
+          url.searchParams.get('projectId') ||
+          (await listUserProjects(actionCtx)).projects[0]?.id;
         if (!resolvedId) {
           return Response.json({ error: 'No project found' }, { status: 404 });
         }
-        const csv = await exportEventsCsv(chHandle.clickhouseUrl, resolvedId);
+        const csv = await csvExporter.run(chHandle.clickhouseUrl, resolvedId);
         return new Response(csv, {
           headers: {
             'content-type': 'text/csv; charset=utf-8',
-            'content-disposition': `attachment; filename="${resolvedId}-events.csv"`,
-          },
-        });
-      } catch (err) {
-        return Response.json(
-          { error: err instanceof Error ? err.message : String(err) },
-          { status: 500 }
-        );
-      }
-    }
-    if (pathname === '/_acde/api/export/profiles.csv' && req.method === 'GET') {
-      if (!chHandle) {
-        return Response.json({ error: 'ClickHouse not ready' }, { status: 503 });
-      }
-      try {
-        const projectId = url.searchParams.get('projectId');
-        const resolvedId =
-          projectId || (await listUserProjects(actionCtx)).projects[0]?.id;
-        if (!resolvedId) {
-          return Response.json({ error: 'No project found' }, { status: 404 });
-        }
-        const csv = await exportProfilesCsv(chHandle.clickhouseUrl, resolvedId);
-        return new Response(csv, {
-          headers: {
-            'content-type': 'text/csv; charset=utf-8',
-            'content-disposition': `attachment; filename="${resolvedId}-profiles.csv"`,
+            'content-disposition': `attachment; filename="${resolvedId}-${csvExporter.suffix}.csv"`,
           },
         });
       } catch (err) {
@@ -574,7 +559,7 @@ async function handleHttpRequest(
     if (pathname === '/_api' || pathname.startsWith('/_api/')) {
       const stripped = pathname.slice('/_api'.length) || '/';
       const upgradeHeader = req.headers.get('upgrade');
-      if (srv && upgradeHeader && upgradeHeader.toLowerCase() === 'websocket') {
+      if (upgradeHeader && upgradeHeader.toLowerCase() === 'websocket') {
         const upstreamUrl = `ws://127.0.0.1:${opProcs.apiPort}${stripped}${search}`;
         const upgraded = srv.upgrade(req, {
           data: {
@@ -616,168 +601,68 @@ async function handleHttpRequest(
       );
     }
 
-  // 7. Everything else -> OpenPanel Dashboard process (with Dopame overlay script injected)
-  return await proxyHttpRequest(
-    req,
-    `${opProcs.dashboardBaseUrl}${pathname}${search}`,
-    { injectOverlay: true }
-  );
-}
+    // 7. Everything else -> OpenPanel Dashboard process (with Dopame overlay script injected)
+    return await proxyHttpRequest(
+      req,
+      `${opProcs.dashboardBaseUrl}${pathname}${search}`,
+      { injectOverlay: true }
+    );
+  },
+  websocket: {
+    open(ws) {
+      const { upstreamUrl, cookie } = ws.data;
+      const upstream = new WebSocket(upstreamUrl, {
+        headers: cookie ? { cookie } : undefined,
+      } as unknown as string[]);
+      ws.data.upstream = upstream;
 
-let httpServer: { stop: (closeActive?: boolean) => void; port: number } | null =
-  null;
-
-if (STDIO_BRIDGE_MODE) {
-  const FRAME_PREFIX = '\x1eACDE_RES:';
-  const sendFrame = (payload: Record<string, unknown>) => {
-    process.stdout.write(`${FRAME_PREFIX}${JSON.stringify(payload)}\n`);
-  };
-
-  const handleBridgeLine = async (line: string) => {
-    if (!line.trim()) return;
-    let msg: {
-      id: number;
-      method: string;
-      path: string;
-      headers?: Array<[string, string]>;
-      bodyBase64?: string;
-    };
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      return;
-    }
-    try {
-      const headers = new Headers();
-      for (const [k, v] of msg.headers ?? []) {
+      upstream.addEventListener('open', () => {
+        for (const msg of ws.data.pending) {
+          upstream.send(msg);
+        }
+        ws.data.pending = [];
+      });
+      upstream.addEventListener('message', (ev) => {
         try {
-          headers.append(k, v);
+          ws.send(ev.data as string | ArrayBuffer);
+        } catch {
+          // client already closed
+        }
+      });
+      upstream.addEventListener('close', () => {
+        try {
+          ws.close();
         } catch {
           // ignore
         }
-      }
-      const method = (msg.method || 'GET').toUpperCase();
-      const body =
-        method !== 'GET' && method !== 'HEAD' && msg.bodyBase64
-          ? Buffer.from(msg.bodyBase64, 'base64')
-          : undefined;
-      const req = new Request(`${PUBLIC_ORIGIN}${msg.path || '/'}`, {
-        method,
-        headers,
-        body,
       });
-      const res = await handleHttpRequest(req);
-      const outHeaders: Array<[string, string]> = [];
-      res.headers.forEach((value, key) => {
-        if (key.toLowerCase() !== 'set-cookie') {
-          outHeaders.push([key, value]);
-        }
-      });
-      if (typeof res.headers.getSetCookie === 'function') {
-        for (const ck of res.headers.getSetCookie()) {
-          outHeaders.push(['set-cookie', ck]);
-        }
-      }
-      const bodyBuf =
-        method === 'HEAD' || res.status === 204 || res.status === 304
-          ? ''
-          : Buffer.from(await res.arrayBuffer()).toString('base64');
-      sendFrame({
-        id: msg.id,
-        status: res.status,
-        headers: outHeaders,
-        bodyBase64: bodyBuf,
-      });
-    } catch (err) {
-      sendFrame({
-        id: msg.id,
-        status: 500,
-        headers: [['content-type', 'text/plain; charset=utf-8']],
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  };
-
-  (async () => {
-    const decoder = new TextDecoder();
-    let buf = '';
-    for await (const chunk of Bun.stdin.stream()) {
-      buf += decoder.decode(chunk, { stream: true });
-      let nl = buf.indexOf('\n');
-      while (nl !== -1) {
-        const line = buf.slice(0, nl).replace(/\r$/, '');
-        buf = buf.slice(nl + 1);
-        void handleBridgeLine(line);
-        nl = buf.indexOf('\n');
-      }
-    }
-    await gracefulShutdown('STDIN_EOF');
-  })().catch((err) => {
-    console.error('[openpanel-gateway] stdio bridge error:', err);
-  });
-
-  console.error(`[openpanel-gateway] Running in stdio-bridge mode (origin=${PUBLIC_ORIGIN})`);
-} else {
-  const srv = Bun.serve<WsBridgeData>({
-    port: PORT,
-    idleTimeout: 120,
-    fetch: (req, serverInstance) => handleHttpRequest(req, serverInstance),
-    websocket: {
-      open(ws) {
-        const { upstreamUrl, cookie } = ws.data;
-        const upstream = new WebSocket(upstreamUrl, {
-          headers: cookie ? { cookie } : undefined,
-        } as unknown as string[]);
-        ws.data.upstream = upstream;
-
-        upstream.addEventListener('open', () => {
-          for (const msg of ws.data.pending) {
-            upstream.send(msg);
-          }
-          ws.data.pending = [];
-        });
-        upstream.addEventListener('message', (ev) => {
-          try {
-            ws.send(ev.data as string | ArrayBuffer);
-          } catch {
-            // client already closed
-          }
-        });
-        upstream.addEventListener('close', () => {
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-        });
-        upstream.addEventListener('error', () => {
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-        });
-      },
-      message(ws, msg) {
-        const upstream = ws.data.upstream;
-        if (upstream && upstream.readyState === WebSocket.OPEN) {
-          upstream.send(msg as string | ArrayBuffer);
-        } else {
-          ws.data.pending.push(msg as string | Uint8Array);
-        }
-      },
-      close(ws) {
+      upstream.addEventListener('error', () => {
         try {
-          ws.data.upstream?.close();
+          ws.close();
         } catch {
           // ignore
         }
-      },
+      });
     },
-  });
-  httpServer = srv;
-  console.log(`[openpanel-gateway] Listening on port ${srv.port} (origin=${PUBLIC_ORIGIN})`);
-}
+    message(ws, msg) {
+      const upstream = ws.data.upstream;
+      if (upstream && upstream.readyState === WebSocket.OPEN) {
+        upstream.send(msg as string | ArrayBuffer);
+      } else {
+        ws.data.pending.push(msg as string | Uint8Array);
+      }
+    },
+    close(ws) {
+      try {
+        ws.data.upstream?.close();
+      } catch {
+        // ignore
+      }
+    },
+  },
+});
+
+console.log(`[openpanel-gateway] Listening on port ${server.port} (origin=${PUBLIC_ORIGIN})`);
 
 // Start the full bundled stack in the background so the window opens immediately
 bootStack();
@@ -785,9 +670,9 @@ bootStack();
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.error(`[openpanel-gateway] Received ${signal}, shutting down all processes and services...`);
+  console.log(`[openpanel-gateway] Received ${signal}, shutting down all processes and services...`);
   try {
-    httpServer?.stop(true);
+    server.stop(true);
   } catch {
     // ignore
   }

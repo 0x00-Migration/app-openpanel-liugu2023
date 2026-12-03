@@ -34,8 +34,7 @@
 
 ### 适配层（`src/` 与 `scripts/`）
 
-- `src/acde-entry.ts`：纯 `acde 2.0` 后端入口（仅导入 `acde:backend`，导出 `{ fetch, shutdown }`，零 `node:*`/`bun:*` 依赖），通过 `spawnWorker` 拉起随包原生可执行程序 `runtime/bun` 运行 `runtime/supervisor.js --stdio-bridge`，并将 HTTP 请求/响应与多条 `Set-Cookie` 经帧化 stdio 复用转发。
-- `src/server.ts`：OpenPanel 进程编排与同源网关（同时支持 `--stdio-bridge` 模式与独立 HTTP 调试模式，由 `prepare-runtime.ts` 打包为 `runtime/supervisor.js`），负责：
+- `src/server.ts`：主后端入口（监听 `PORT=3000`，由 Dopame `acdev 1.2.3` 运行时自动改写为 `$ACDE_APP_SOCKETS/3000.sock`，配置 `lifetime: "app"` 保证刷新、跳转与多窗口复用同一后端），负责：
   - 首次启动展示实时进度页，后台并行拉起 PostgreSQL、Redis、ClickHouse 与迁移；
   - 同一应用内拉起并守护 `api`、`worker`、`dashboard` 三个 OpenPanel 进程；
   - 同源反向代理（`/_api/*` 含 HTTP 与 `/_api/live/*` WebSocket 转发到 `api`，`/testbed` 提供内置 SDK 测试页，`/studio` 提供扩展工具箱，其余路径转发到 `dashboard` 并自动注入 `/_acde/overlay.js`）；
@@ -43,7 +42,7 @@
 - `src/testbed.ts`：内置 SDK 测试页（`/testbed`），内嵌官方 `op1.js`（`/_op-sdk/op1.js`），支持自动读取当前登录用户的项目与 `clientId`、上报页面访问、自定义事件、两步漏斗事件、用户画像 `identify` / `increment` 以及实时上报日志。
 - `src/studio.ts` & `src/features/*`：Dopame 扩展工具箱（`/studio`），实现 4 项原项目 UI 未提供的新功能（实时埋点抓包与重放、可视化场景数据模拟器、ClickHouse 只读 SQL 探索器、多格式离线分析报告导出）。
 - `src/actions-api.ts` & `src/dopame-overlay.ts`：提供浮层工具栏（快捷跳转 SDK 测试页与扩展工具箱、应用内打开链接对话框、随包服务健康监控面板）以及 7 个 `acde:actions` 总管调用处理器。
-- `scripts/prepare-runtime.ts`：可复现构建脚本，校验 SHA-256 并下载打包 Linux x86_64 的 PostgreSQL 16.4.0、Redis 7.2.5、ClickHouse 26.1.3.52，应用 `patches/*.patch` 并构建 OpenPanel 后端/前端后封装为 6 个常规 `.tar.gz` 归档与 `manifest.json` 写入 `runtime/`（0 符号链接、0 点文件，完全兼容 `acdev 2.0.7` 的 `backend.files` 校验；首次启动时自动并发解压到 `$ACDE_APP_DATA/.runtime/<buildId>/`，后续启动直接复用）。
+- `scripts/prepare-runtime.ts`：可复现构建脚本，校验 SHA-256 并下载打包 Linux x86_64 的 PostgreSQL 16.4.0、Redis 7.2.5、ClickHouse 26.1.3.52，应用 `patches/*.patch` 并构建 OpenPanel 后端/前端后封装为 6 个常规 `.tar.gz` 归档与 `manifest.json` 写入 `runtime/`（体积更小、零断链，首次启动时自动并发解压到 `$ACDE_APP_DATA/.runtime/<buildId>/`，后续启动直接复用）。
 
 ## 服务
 
@@ -75,7 +74,7 @@ cd app-openpanel-liugu2023
 # 2. 安装依赖（postinstall 会自动执行 scripts/prepare-runtime.ts，下载校验 PG/Redis/CH、打补丁并构建 runtime/）
 bun install
 
-# 3. 校验并打包 Dopame 应用（建议使用最新版 acdev 2.0.7）
+# 3. 校验并打包 Dopame 应用（固定使用 acdev 1.2.3）
 acdev check --platform linux
 acdev build
 ```
@@ -134,7 +133,7 @@ acdev build
 - **总管能操作**：
   - 通过 `patches/0005-a11y-semantic-labels.patch` 为 OpenPanel 控制台的可点击表格行（用户画像列表等）补齐 `role="button"`、`tabIndex`、键盘操作与包含姓名/邮箱的 `aria-label`，并为侧边栏菜单/遮罩按钮及漏斗步骤拖拽按钮补全可读标签；
   - 内置 SDK 测试页（`/testbed`）、扩展工具箱（`/studio`）及浮层工具栏/对话框全部采用原生 `<button>`、`<a>`、`<input>`、`<select>`、`<label>`、`role="tab"`/`tabpanel`/`dialog`/`status`/`log` 与清晰中文 `aria-label`。
-- **总管能调用**（已在 `acde.config.jsonc` 的 `actions` 中按 `acdev 2.0.7` Schema 声明，并在 `/_acde/overlay.js` 通过 `acde:actions` 登记 7 个处理函数，覆盖全部 4 条核心功能）：
+- **总管能调用**（已在 `acde.config.jsonc` 的 `actions` 中按 `acdev 1.2.3` Schema 声明，并在 `/_acde/overlay.js` 通过 `acde:actions` 登记 7 个处理函数，覆盖全部 4 条核心功能）：
   1. `register_account`：在当前窗口内注册新账号并自动登录（已存在则自动登录），写入同源 Session Cookie 并返回登录态与用户 ID。
   2. `list_projects`（只读）：列出当前已登录账号下的组织、项目及 `clientId`。
   3. `create_project`：在当前组织（首次使用自动新建组织）下创建项目并返回 `projectId`、`organizationId`、`clientId`、`dashboardPath`。

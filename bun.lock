@@ -3,13 +3,13 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "my-app",
+      "name": "openpanel",
       "devDependencies": {
-        "@acde/api": "https://pkgs.dopame.ai/acdev/2.0.7/acde-api-2.0.7.tar.gz",
+        "@acde/api": "file:./.acde-sdk",
       },
     },
   },
   "packages": {
-    "@acde/api": ["@acde/api@https://pkgs.dopame.ai/acdev/2.0.7/acde-api-2.0.7.tar.gz", {}, "sha512-SeK2o7dWslprA0SFm5/Qqswrv6zg1ayCz1An4urhYcWWOkNajZcETWHIcTs3j7SyWbN+SYSb/LcCWg+RQPKgDw=="],
+    "@acde/api": ["@acde/api@file:.acde-sdk", {}],
   }
 }

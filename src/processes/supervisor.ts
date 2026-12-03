@@ -2,9 +2,12 @@ import path from 'node:path';
 import type { Subprocess } from 'bun';
 import {
   allocateDistinctLoopbackPorts,
+  buildCleanChildEnv,
   type PersistedSecrets,
+  pipeProcessLogs,
   resolveBunExecutable,
   type RuntimePaths,
+  stopSubprocess,
   waitFor,
 } from '../runtime-paths';
 
@@ -20,30 +23,6 @@ export interface OpenPanelProcesses {
     dashboard: 'running' | 'stopped';
   };
   stop: () => Promise<void>;
-}
-
-function pipeLogs(label: string, proc: Subprocess) {
-  const drain = async (
-    stream: ReadableStream<Uint8Array> | number | undefined,
-    isErr: boolean
-  ) => {
-    if (!stream || typeof stream === 'number') return;
-    const reader = stream.getReader();
-    const dec = new TextDecoder();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const text = dec.decode(value).trim();
-      if (!text) continue;
-      if (isErr) {
-        console.error(`[${label}] ${text}`);
-      } else {
-        console.log(`[${label}] ${text}`);
-      }
-    }
-  };
-  drain(proc.stdout, false).catch(() => undefined);
-  drain(proc.stderr, true).catch(() => undefined);
 }
 
 export async function startOpenPanelProcesses(opts: {
@@ -73,22 +52,9 @@ export async function startOpenPanelProcesses(opts: {
   const dashEntry = path.join(paths.dashboardDir, 'server', 'index.mjs');
   const dashCwd = paths.dashboardDir;
 
-  // Strip ACDE_APP_SOCKETS and preload options so child processes bind cleanly to their
-  // private 127.0.0.1 loopback ports while the gateway listens on the app's AF_UNIX socket.
-  const cleanBaseEnv: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (
-      v !== undefined &&
-      k !== 'ACDE_APP_SOCKETS' &&
-      k !== 'ACDE_APP_CHANNEL' &&
-      k !== 'ACDE_APP_CONTROL' &&
-      k !== 'NODE_OPTIONS' &&
-      k !== 'BUN_OPTIONS' &&
-      k !== 'PORT'
-    ) {
-      cleanBaseEnv[k] = v;
-    }
-  }
+  // Strip ACDE_APP_SOCKETS, PORT, and preload options so child processes bind cleanly
+  // to their private 127.0.0.1 loopback ports while the gateway listens on AF_UNIX.
+  const cleanBaseEnv = buildCleanChildEnv(['PORT']);
 
   const sharedBackendEnv: Record<string, string> = {
     ...cleanBaseEnv,
@@ -115,6 +81,7 @@ export async function startOpenPanelProcesses(opts: {
   let apiProc: Subprocess | null = null;
   let workerProc: Subprocess | null = null;
   let dashProc: Subprocess | null = null;
+  const restartTimers = new Set<ReturnType<typeof setTimeout>>();
 
   const spawnSupervised = (
     name: 'api' | 'worker' | 'dashboard',
@@ -126,15 +93,17 @@ export async function startOpenPanelProcesses(opts: {
     const start = () => {
       const p = Bun.spawn(cmd, { cwd, env, stdout: 'pipe', stderr: 'pipe' });
       assign(p);
-      pipeLogs(name, p);
+      pipeProcessLogs(name, p);
       p.exited.then((code) => {
         if (!shuttingDown) {
           console.error(
             `[supervisor] ${name} exited unexpectedly (code=${code}), restarting in 1s...`
           );
-          setTimeout(() => {
+          const timer = setTimeout(() => {
+            restartTimers.delete(timer);
             if (!shuttingDown) start();
           }, 1000);
+          restartTimers.add(timer);
         }
       });
     };
@@ -205,37 +174,31 @@ export async function startOpenPanelProcesses(opts: {
   const apiBaseUrl = `http://127.0.0.1:${apiPort}`;
   const dashboardBaseUrl = `http://127.0.0.1:${dashboardPort}`;
 
-  await waitFor(
-    'OpenPanel worker readiness',
-    async () => {
-      const res = await fetch(`http://127.0.0.1:${workerPort}/healthz/ready`);
-      return res.ok;
-    },
-    60_000,
-    400
-  );
-
-  await waitFor(
-    'OpenPanel API readiness',
-    async () => {
-      const res = await fetch(`${apiBaseUrl}/healthz/ready`);
-      return res.ok;
-    },
-    60_000,
-    400
-  );
-
-  await waitFor(
-    'OpenPanel Dashboard readiness',
-    async () => {
-      const res = await fetch(`${dashboardBaseUrl}/login`, {
-        redirect: 'manual',
-      });
-      return res.status >= 200 && res.status < 500;
-    },
-    60_000,
-    400
-  );
+  await Promise.all([
+    waitFor(
+      'OpenPanel worker readiness',
+      async () => (await fetch(`http://127.0.0.1:${workerPort}/healthz/ready`)).ok,
+      60_000,
+      400
+    ),
+    waitFor(
+      'OpenPanel API readiness',
+      async () => (await fetch(`${apiBaseUrl}/healthz/ready`)).ok,
+      60_000,
+      400
+    ),
+    waitFor(
+      'OpenPanel Dashboard readiness',
+      async () => {
+        const res = await fetch(`${dashboardBaseUrl}/login`, {
+          redirect: 'manual',
+        });
+        return res.status >= 200 && res.status < 500;
+      },
+      60_000,
+      400
+    ),
+  ]);
 
   // Wait for all ClickHouse code migrations (through the latest ai_events table) to complete
   onStatus?.('Waiting for ClickHouse schema migrations...');
@@ -272,31 +235,14 @@ export async function startOpenPanelProcesses(opts: {
     }),
     stop: async () => {
       shuttingDown = true;
+      for (const timer of restartTimers) {
+        clearTimeout(timer);
+      }
+      restartTimers.clear();
       const procs = [dashProc, apiProc, workerProc].filter(
         (p): p is Subprocess => p !== null
       );
-      for (const p of procs) {
-        if (p.exitCode === null) {
-          try {
-            p.kill('SIGTERM');
-          } catch {
-            // ignore
-          }
-        }
-      }
-      await Promise.race([
-        Promise.allSettled(procs.map((p) => p.exited)),
-        Bun.sleep(4000),
-      ]);
-      for (const p of procs) {
-        if (p.exitCode === null) {
-          try {
-            p.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-        }
-      }
+      await Promise.allSettled(procs.map((p) => stopSubprocess(p, 4000)));
     },
   };
 }

@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Subprocess } from 'bun';
-import { type RuntimePaths, waitFor } from '../runtime-paths';
+import {
+  pipeProcessLogs,
+  type RuntimePaths,
+  stopSubprocess,
+  waitFor,
+} from '../runtime-paths';
 
 export interface RedisHandle {
   redisUrl: string;
@@ -65,18 +70,7 @@ export async function startRedis(
     }
   );
 
-  (async () => {
-    if (proc.stderr && typeof proc.stderr !== 'number') {
-      const reader = proc.stderr.getReader();
-      const dec = new TextDecoder();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const text = dec.decode(value).trim();
-        if (text) console.error(`[redis] ${text}`);
-      }
-    }
-  })().catch(() => undefined);
+  pipeProcessLogs('redis', proc, { logStdout: false });
 
   await waitFor(
     'Redis AF_UNIX socket',
@@ -102,20 +96,7 @@ export async function startRedis(
     socketPath,
     pid: proc.pid,
     stop: async () => {
-      if (proc.exitCode !== null) return;
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        return;
-      }
-      await Promise.race([proc.exited, Bun.sleep(3000)]);
-      if (proc.exitCode === null) {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }
+      await stopSubprocess(proc, 3000);
       try {
         if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
       } catch {

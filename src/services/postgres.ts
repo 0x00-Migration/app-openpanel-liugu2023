@@ -2,7 +2,14 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import type { Subprocess } from 'bun';
-import { resolveBunExecutable, type RuntimePaths, waitFor } from '../runtime-paths';
+import {
+  buildCleanChildEnv,
+  pipeProcessLogs,
+  resolveBunExecutable,
+  type RuntimePaths,
+  stopSubprocess,
+  waitFor,
+} from '../runtime-paths';
 
 function canConnectUnixSocket(socketPath: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -130,19 +137,7 @@ export async function startPostgres(
     }
   );
 
-  // Drain stderr asynchronously so buffer never blocks
-  (async () => {
-    if (proc.stderr && typeof proc.stderr !== 'number') {
-      const reader = proc.stderr.getReader();
-      const dec = new TextDecoder();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const text = dec.decode(value).trim();
-        if (text) console.error(`[postgres] ${text}`);
-      }
-    }
-  })().catch(() => undefined);
+  pipeProcessLogs('postgres', proc, { logStdout: false });
 
   await waitFor(
     'PostgreSQL AF_UNIX socket',
@@ -192,7 +187,7 @@ export async function startPostgres(
     {
       cwd: path.join(paths.openpanelDir, 'packages', 'db'),
       env: {
-        ...process.env,
+        ...buildCleanChildEnv(),
         DATABASE_URL: databaseUrl,
         DATABASE_URL_DIRECT: databaseUrl,
         PRISMA_HIDE_UPDATE_MESSAGE: '1',
@@ -211,21 +206,6 @@ export async function startPostgres(
     databaseUrl,
     socketDir: paths.socketsDir,
     pid: proc.pid,
-    stop: async () => {
-      if (proc.exitCode !== null) return;
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        return;
-      }
-      await Promise.race([proc.exited, Bun.sleep(4000)]);
-      if (proc.exitCode === null) {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }
-    },
+    stop: () => stopSubprocess(proc, 4000),
   };
 }

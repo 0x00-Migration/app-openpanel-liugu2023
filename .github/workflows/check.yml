@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ACDEV_VERSION: 2.0.7
+  ACDEV_VERSION: 1.2.3
 
 jobs:
   check:

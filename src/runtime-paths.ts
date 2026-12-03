@@ -3,22 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Subprocess } from 'bun';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
-function readCliFlag(flag: string): string | undefined {
-  const idx = process.argv.indexOf(flag);
-  if (idx !== -1 && idx + 1 < process.argv.length) {
-    return process.argv[idx + 1];
-  }
-  return undefined;
-}
-
 export function resolveBunExecutable(): string {
-  const bundledBun = path.join(resolveRuntimeDir(), 'bun');
-  if (fs.existsSync(bundledBun)) {
-    return bundledBun;
-  }
   if (path.basename(process.execPath).toLowerCase().startsWith('bun')) {
     return process.execPath;
   }
@@ -45,9 +34,7 @@ export interface RuntimePaths {
 
 export function resolveRuntimeDir(): string {
   const candidates = [
-    readCliFlag('--runtime-dir'),
     process.env.OPENPANEL_RUNTIME_DIR,
-    THIS_DIR,
     path.resolve(THIS_DIR, '../runtime'),
     path.resolve(THIS_DIR, 'runtime'),
     path.resolve(process.cwd(), 'runtime'),
@@ -90,7 +77,6 @@ function buildPaths(bundleDir: string, runtimeDir: string, dataDir: string, sock
 export function resolveRuntimePaths(): RuntimePaths {
   const bundleDir = resolveRuntimeDir();
   const dataDir =
-    readCliFlag('--data-dir') ||
     process.env.ACDE_APP_DATA ||
     process.env.OPENPANEL_DATA_DIR ||
     path.join(
@@ -108,8 +94,8 @@ export function resolveRuntimePaths(): RuntimePaths {
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(socketsDir, { recursive: true, mode: 0o700 });
 
-  // If bundleDir holds packed .tar.gz archives (acdev 2.0.7 symlink-free layout),
-  // runtimeDir resolves into $ACDE_APP_DATA/.runtime/<buildId> after extraction.
+  // If bundleDir holds packed .tar.gz archives, runtimeDir resolves into
+  // $ACDE_APP_DATA/.runtime/<buildId> after first-boot extraction.
   const manifestPath = path.join(bundleDir, 'manifest.json');
   if (fs.existsSync(manifestPath)) {
     try {
@@ -240,8 +226,89 @@ export function loadOrCreateSecrets(dataDir: string): PersistedSecrets {
   return secrets;
 }
 
-export function allocateLoopbackPort(): Promise<number> {
-  return allocateDistinctLoopbackPorts(1).then((ports) => ports[0]!);
+const STRIPPED_CHILD_ENV_KEYS = new Set([
+  'ACDE_APP_SOCKETS',
+  'ACDE_APP_CHANNEL',
+  'ACDE_APP_CONTROL',
+  'NODE_OPTIONS',
+  'BUN_OPTIONS',
+]);
+
+/**
+ * Returns a copy of `process.env` with Dopame preload / socket-hook variables removed
+ * so child processes can bind private 127.0.0.1 loopback ports or run CLI tools cleanly.
+ */
+export function buildCleanChildEnv(
+  extraStrip: readonly string[] = []
+): Record<string, string> {
+  const skip =
+    extraStrip.length > 0
+      ? new Set([...STRIPPED_CHILD_ENV_KEYS, ...extraStrip])
+      : STRIPPED_CHILD_ENV_KEYS;
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && !skip.has(k)) {
+      env[k] = v;
+    }
+  }
+  return env;
+}
+
+/**
+ * Continuously drains both stdout and stderr of a spawned subprocess so OS pipe
+ * buffers never fill up and stall the child process.
+ */
+export function pipeProcessLogs(
+  label: string,
+  proc: Subprocess,
+  opts: { logStdout?: boolean } = {}
+): void {
+  const { logStdout = true } = opts;
+  const drain = async (
+    stream: ReadableStream<Uint8Array> | number | undefined,
+    isErr: boolean
+  ) => {
+    if (!stream || typeof stream === 'number') return;
+    const reader = stream.getReader();
+    const dec = new TextDecoder();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!isErr && !logStdout) continue;
+      const text = dec.decode(value).trim();
+      if (!text) continue;
+      if (isErr) {
+        console.error(`[${label}] ${text}`);
+      } else {
+        console.log(`[${label}] ${text}`);
+      }
+    }
+  };
+  drain(proc.stdout, false).catch(() => undefined);
+  drain(proc.stderr, true).catch(() => undefined);
+}
+
+/**
+ * Gracefully terminates a subprocess with SIGTERM, escalating to SIGKILL after `timeoutMs`.
+ */
+export async function stopSubprocess(
+  proc: Subprocess,
+  timeoutMs = 4000
+): Promise<void> {
+  if (proc.exitCode !== null) return;
+  try {
+    proc.kill('SIGTERM');
+  } catch {
+    return;
+  }
+  await Promise.race([proc.exited, Bun.sleep(timeoutMs)]);
+  if (proc.exitCode === null) {
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
 }
 
 /**
@@ -274,21 +341,9 @@ const count = Number(process.argv[1] || 1);
   }
 })().catch((e) => { console.error(e); process.exit(1); });
 `;
-  const cleanEnv: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (
-      v !== undefined &&
-      k !== 'ACDE_APP_SOCKETS' &&
-      k !== 'ACDE_APP_CHANNEL' &&
-      k !== 'NODE_OPTIONS' &&
-      k !== 'BUN_OPTIONS'
-    ) {
-      cleanEnv[k] = v;
-    }
-  }
   const proc = Bun.spawnSync(
     [resolveBunExecutable(), '-e', probeCode, String(count)],
-    { env: cleanEnv, stdout: 'pipe', stderr: 'pipe' }
+    { env: buildCleanChildEnv(), stdout: 'pipe', stderr: 'pipe' }
   );
   if (proc.exitCode !== 0) {
     throw new Error(

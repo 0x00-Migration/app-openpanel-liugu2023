@@ -3,7 +3,9 @@ import path from 'node:path';
 import type { Subprocess } from 'bun';
 import {
   allocateDistinctLoopbackPorts,
+  pipeProcessLogs,
   type RuntimePaths,
+  stopSubprocess,
   waitFor,
 } from '../runtime-paths';
 
@@ -142,18 +144,7 @@ export async function startClickHouse(
     }
   );
 
-  (async () => {
-    if (proc.stderr && typeof proc.stderr !== 'number') {
-      const reader = proc.stderr.getReader();
-      const dec = new TextDecoder();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const text = dec.decode(value).trim();
-        if (text) console.error(`[clickhouse] ${text}`);
-      }
-    }
-  })().catch(() => undefined);
+  pipeProcessLogs('clickhouse', proc, { logStdout: false });
 
   await waitFor(
     'ClickHouse HTTP server',
@@ -184,21 +175,6 @@ export async function startClickHouse(
     httpPort,
     tcpPort,
     pid: proc.pid,
-    stop: async () => {
-      if (proc.exitCode !== null) return;
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        return;
-      }
-      await Promise.race([proc.exited, Bun.sleep(5000)]);
-      if (proc.exitCode === null) {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }
-    },
+    stop: () => stopSubprocess(proc, 5000),
   };
 }
