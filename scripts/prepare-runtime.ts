@@ -40,19 +40,29 @@ const PRISMA_VERSION = '6.14.0';
 const ARTIFACTS = {
   postgres: {
     filename: 'pg-16.4.0-linux-amd64.jar',
-    url: 'https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/16.4.0/embedded-postgres-binaries-linux-amd64-16.4.0.jar',
+    urls: [
+      'https://maven-central.storage-download.googleapis.com/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/16.4.0/embedded-postgres-binaries-linux-amd64-16.4.0.jar',
+      'https://maven.aliyun.com/repository/central/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/16.4.0/embedded-postgres-binaries-linux-amd64-16.4.0.jar',
+      'https://repo.maven.apache.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/16.4.0/embedded-postgres-binaries-linux-amd64-16.4.0.jar',
+      'https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/16.4.0/embedded-postgres-binaries-linux-amd64-16.4.0.jar',
+    ],
     sha256:
       '14a5cf546aee7d327a2f5b46be6c571f2f724a2b485c270d46f3e44a1ac3df18',
   },
   redis: {
     filename: 'redis-tools-7.2.5-amd64.deb',
-    url: 'https://packages.redis.io/deb/pool/jammy/r/re/redis-tools_7.2.5-1rl1~jammy1_amd64.deb',
+    urls: [
+      'https://packages.redis.io/deb/pool/jammy/r/re/redis-tools_7.2.5-1rl1~jammy1_amd64.deb',
+    ],
     sha256:
       'ae7d65c18b71669d1dd28a0e81fcbf1f788f18d645c0255b5711eb518de2574c',
   },
   clickhouse: {
     filename: 'clickhouse-26.1.3.52-amd64.tgz',
-    url: 'https://packages.clickhouse.com/tgz/stable/clickhouse-common-static-26.1.3.52-amd64.tgz',
+    urls: [
+      'https://packages.clickhouse.com/tgz/stable/clickhouse-common-static-26.1.3.52-amd64.tgz',
+      'https://github.com/ClickHouse/ClickHouse/releases/download/v26.1.3.52-stable/clickhouse-common-static-26.1.3.52-amd64.tgz',
+    ],
     sha256:
       '24dbc8f576eeac5671511e8a8ddad38fe820992c4131a506e76d942d748df7d1',
   },
@@ -88,7 +98,7 @@ async function sha256File(filePath: string): Promise<string> {
 
 async function downloadVerified(art: {
   filename: string;
-  url: string;
+  urls: readonly string[];
   sha256: string;
 }): Promise<string> {
   fs.mkdirSync(CACHE_DIR, { recursive: true });
@@ -101,16 +111,30 @@ async function downloadVerified(art: {
     }
     fs.unlinkSync(dest);
   }
-  console.log(`[download] ${art.url}`);
-  run(['curl', '-fsSL', '--retry', '3', '-o', dest, art.url]);
-  const actual = await sha256File(dest);
-  if (actual !== art.sha256) {
-    fs.unlinkSync(dest);
-    throw new Error(
-      `SHA-256 mismatch for ${art.filename}: expected ${art.sha256}, got ${actual}`
+
+  let lastErr = '';
+  for (const url of art.urls) {
+    console.log(`[download] ${url}`);
+    const proc = Bun.spawnSync(
+      ['curl', '-fsSL', '--retry', '2', '--retry-delay', '2', '-o', dest, url],
+      { stdout: 'inherit', stderr: 'inherit' }
     );
+    if (proc.exitCode !== 0 || !fs.existsSync(dest)) {
+      lastErr = `curl exit ${proc.exitCode} for ${url}`;
+      fs.rmSync(dest, { force: true });
+      console.warn(`[download] Mirror failed (${lastErr}), trying next mirror...`);
+      continue;
+    }
+    const actual = await sha256File(dest);
+    if (actual !== art.sha256) {
+      lastErr = `SHA-256 mismatch for ${url}: expected ${art.sha256}, got ${actual}`;
+      fs.rmSync(dest, { force: true });
+      console.warn(`[download] ${lastErr}, trying next mirror...`);
+      continue;
+    }
+    return dest;
   }
-  return dest;
+  throw new Error(`All mirrors failed for ${art.filename}: ${lastErr}`);
 }
 
 async function prepareServices(workRoot: string): Promise<void> {
