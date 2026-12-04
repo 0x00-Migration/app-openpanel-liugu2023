@@ -5,7 +5,6 @@ export function renderTestbedHtml(): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>OpenPanel SDK 测试页 · Dopame OS</title>
-  <script src="/_op-sdk/op1.js" defer></script>
   <style>
     :root {
       --bg: #0b0f17;
@@ -236,6 +235,16 @@ export function renderTestbedHtml(): string {
 
     let projects = [];
     let currentClientId = '';
+    let sdkReadyPromise = null;
+
+    function escapeHtml(text) {
+      return String(text ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+    }
 
     function log(msg, detail) {
       const ts = new Date().toLocaleTimeString();
@@ -260,11 +269,18 @@ export function renderTestbedHtml(): string {
       const id = (clientId || '').trim();
       if (!id) {
         setStatus('请先选择一个项目或填写有效的 Client ID。', 'err');
-        return false;
+        sdkReadyPromise = null;
+        return Promise.resolve(false);
       }
       currentClientId = id;
       clientIdInput.value = id;
-      window.op = window.op || function () {
+
+      // Remove any previous op1.js script so switching projects re-instantiates window.openpanel cleanly
+      for (const old of document.querySelectorAll('script[data-op1-sdk="1"]')) {
+        old.remove();
+      }
+      delete window.openpanel;
+      window.op = function () {
         (window.op.q = window.op.q || []).push(arguments);
       };
       window.op('init', {
@@ -274,32 +290,66 @@ export function renderTestbedHtml(): string {
         trackOutgoingLinks: false,
         trackAttributes: true,
       });
-      setStatus('SDK 已初始化 (clientId: ' + id + ', apiUrl: ' + window.location.origin + '/_api)', 'ok');
-      log('SDK initialized', { clientId: id });
-      return true;
+
+      setStatus('正在加载并初始化官方 op1.js SDK...', '');
+      sdkReadyPromise = new Promise((resolve) => {
+        const script = document.createElement('script');
+        script.src = '/_op-sdk/op1.js?v=' + Date.now();
+        script.dataset.op1Sdk = '1';
+        script.onload = () => {
+          if (window.openpanel && typeof window.openpanel.track === 'function') {
+            setStatus(
+              '官方 op1.js SDK 已就绪 (clientId: ' + id + ', apiUrl: ' + window.location.origin + '/_api)',
+              'ok'
+            );
+            log('op1.js SDK initialized', { clientId: id, sdk: 'web' });
+            resolve(true);
+          } else {
+            setStatus('op1.js 加载完成，但未检测到 window.openpanel 实例。', 'err');
+            log('ERROR op1.js init failed', { clientId: id });
+            resolve(false);
+          }
+        };
+        script.onerror = () => {
+          setStatus('加载 /_op-sdk/op1.js 失败。', 'err');
+          log('ERROR failed to load /_op-sdk/op1.js');
+          resolve(false);
+        };
+        document.head.appendChild(script);
+      });
+      return sdkReadyPromise;
     }
 
-    async function sendTrackPayload(body) {
-      if (!currentClientId && !initSdk(clientIdInput.value)) return;
-      const res = await fetch('/_api/track', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'openpanel-client-id': currentClientId,
-          'openpanel-sdk-name': 'web-testbed',
-          'openpanel-sdk-version': '1.0.5',
-        },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setStatus('上报失败 (' + res.status + '): ' + JSON.stringify(data), 'err');
-        log('ERROR ' + res.status, data);
+    async function ensureSdkReady() {
+      const inputId = clientIdInput.value.trim();
+      if (window.openpanel && currentClientId && (!inputId || inputId === currentClientId)) {
+        return true;
+      }
+      if (sdkReadyPromise && (!inputId || inputId === currentClientId)) {
+        const ok = await sdkReadyPromise;
+        if (ok && window.openpanel) return true;
+      }
+      return await initSdk(inputId || currentClientId);
+    }
+
+    async function runSdkCall(type, fn, payloadSummary) {
+      const ready = await ensureSdkReady();
+      if (!ready || !window.openpanel) return null;
+      try {
+        const data = await fn(window.openpanel);
+        if (!data) {
+          setStatus('op1.js 上报失败 (' + type + ')：服务器未返回 200/202（请检查 Client ID 或项目状态）', 'err');
+          log('ERROR ' + type, payloadSummary);
+          return null;
+        }
+        setStatus('上报成功 (' + type + ', via op1.js)', 'ok');
+        log('OK 200 ' + type, { payload: payloadSummary, response: data });
+        return data;
+      } catch (err) {
+        setStatus('op1.js 上报异常: ' + (err?.message || String(err)), 'err');
+        log('ERROR ' + type, { error: err?.message || String(err) });
         return null;
       }
-      setStatus('上报成功 (' + body.type + ')', 'ok');
-      log('OK ' + res.status + ' ' + body.type, { payload: body.payload, response: data });
-      return data;
     }
 
     async function loadProjects() {
@@ -319,12 +369,21 @@ export function renderTestbedHtml(): string {
           return;
         }
         projectSelect.innerHTML = projects
-          .map((p) => '<option value="' + p.id + '">' + p.organizationName + ' / ' + p.name + '</option>')
+          .map(
+            (p) =>
+              '<option value="' +
+              escapeHtml(p.id) +
+              '">' +
+              escapeHtml(p.organizationName) +
+              ' / ' +
+              escapeHtml(p.name) +
+              '</option>'
+          )
           .join('');
         const first = projects[0];
         updateNavLinks(first);
         if (first.clientId) {
-          initSdk(first.clientId);
+          await initSdk(first.clientId);
         }
       } catch (err) {
         setStatus('加载项目失败: ' + err.message, 'err');
@@ -335,27 +394,29 @@ export function renderTestbedHtml(): string {
       const p = projects.find((x) => x.id === projectSelect.value);
       if (p) {
         updateNavLinks(p);
-        if (p.clientId) initSdk(p.clientId);
+        if (p.clientId) void initSdk(p.clientId);
       }
     });
 
     document.getElementById('btn-init-sdk').addEventListener('click', () => {
-      initSdk(clientIdInput.value);
+      void initSdk(clientIdInput.value);
     });
     document.getElementById('btn-refresh-projects').addEventListener('click', loadProjects);
 
     document.getElementById('btn-track-pageview').addEventListener('click', async () => {
       const pathVal = document.getElementById('pageview-path').value.trim() || '/';
       const profileId = document.getElementById('profile-id').value.trim();
-      if (window.op) window.op('track', 'screen_view', { __path: pathVal });
-      await sendTrackPayload({
-        type: 'track',
-        payload: {
-          name: 'screen_view',
-          ...(profileId ? { profileId } : {}),
-          properties: { __path: pathVal, source: 'dopame-testbed' },
+      await runSdkCall(
+        'track',
+        (sdk) => {
+          sdk.lastPath = pathVal;
+          return sdk.track('screen_view', {
+            source: 'dopame-testbed',
+            ...(profileId ? { profileId } : {}),
+          });
         },
-      });
+        { name: 'screen_view', __path: pathVal, ...(profileId ? { profileId } : {}) }
+      );
     });
 
     document.getElementById('btn-track-custom').addEventListener('click', async () => {
@@ -368,63 +429,79 @@ export function renderTestbedHtml(): string {
         return;
       }
       const profileId = document.getElementById('profile-id').value.trim();
-      await sendTrackPayload({
-        type: 'track',
-        payload: {
-          name,
-          ...(profileId ? { profileId } : {}),
-          properties: { __path: '/testbed', ...props },
+      await runSdkCall(
+        'track',
+        (sdk) => {
+          sdk.lastPath = '/testbed';
+          return sdk.track(name, {
+            ...props,
+            ...(profileId ? { profileId } : {}),
+          });
         },
-      });
+        { name, __path: '/testbed', ...(profileId ? { profileId } : {}), properties: props }
+      );
     });
 
     document.getElementById('btn-funnel-step1').addEventListener('click', async () => {
       const step1 = document.getElementById('funnel-step1').value.trim() || 'view_product';
       const profileId = document.getElementById('profile-id').value.trim();
-      await sendTrackPayload({
-        type: 'track',
-        payload: {
-          name: step1,
-          ...(profileId ? { profileId } : {}),
-          properties: { __path: '/product/pro', funnelStep: 1 },
+      await runSdkCall(
+        'track',
+        (sdk) => {
+          sdk.lastPath = '/product/pro';
+          return sdk.track(step1, {
+            funnelStep: 1,
+            ...(profileId ? { profileId } : {}),
+          });
         },
-      });
+        { name: step1, __path: '/product/pro', funnelStep: 1, ...(profileId ? { profileId } : {}) }
+      );
     });
 
     document.getElementById('btn-funnel-step2').addEventListener('click', async () => {
       const step2 = document.getElementById('funnel-step2').value.trim() || 'checkout_completed';
       const profileId = document.getElementById('profile-id').value.trim();
-      await sendTrackPayload({
-        type: 'track',
-        payload: {
-          name: step2,
-          ...(profileId ? { profileId } : {}),
-          properties: { __path: '/checkout/success', funnelStep: 2 },
+      await runSdkCall(
+        'track',
+        (sdk) => {
+          sdk.lastPath = '/checkout/success';
+          return sdk.track(step2, {
+            funnelStep: 2,
+            ...(profileId ? { profileId } : {}),
+          });
         },
-      });
+        { name: step2, __path: '/checkout/success', funnelStep: 2, ...(profileId ? { profileId } : {}) }
+      );
     });
 
     document.getElementById('btn-funnel-both').addEventListener('click', async () => {
       const step1 = document.getElementById('funnel-step1').value.trim() || 'view_product';
       const step2 = document.getElementById('funnel-step2').value.trim() || 'checkout_completed';
       const profileId = document.getElementById('profile-id').value.trim();
-      await sendTrackPayload({
-        type: 'track',
-        payload: {
-          name: step1,
-          ...(profileId ? { profileId } : {}),
-          properties: { __path: '/product/pro', funnelStep: 1 },
+      const firstOk = await runSdkCall(
+        'track',
+        (sdk) => {
+          sdk.lastPath = '/product/pro';
+          return sdk.track(step1, {
+            funnelStep: 1,
+            ...(profileId ? { profileId } : {}),
+          });
         },
-      });
+        { name: step1, __path: '/product/pro', funnelStep: 1, ...(profileId ? { profileId } : {}) }
+      );
+      if (!firstOk) return;
       await new Promise((r) => setTimeout(r, 350));
-      await sendTrackPayload({
-        type: 'track',
-        payload: {
-          name: step2,
-          ...(profileId ? { profileId } : {}),
-          properties: { __path: '/checkout/success', funnelStep: 2 },
+      await runSdkCall(
+        'track',
+        (sdk) => {
+          sdk.lastPath = '/checkout/success';
+          return sdk.track(step2, {
+            funnelStep: 2,
+            ...(profileId ? { profileId } : {}),
+          });
         },
-      });
+        { name: step2, __path: '/checkout/success', funnelStep: 2, ...(profileId ? { profileId } : {}) }
+      );
     });
 
     document.getElementById('btn-identify').addEventListener('click', async () => {
@@ -440,16 +517,14 @@ export function renderTestbedHtml(): string {
         setStatus('画像属性 JSON 格式无效', 'err');
         return;
       }
-      await sendTrackPayload({
-        type: 'identify',
-        payload: {
-          profileId,
-          firstName: document.getElementById('profile-first').value.trim(),
-          lastName: document.getElementById('profile-last').value.trim(),
-          email: document.getElementById('profile-email').value.trim(),
-          properties,
-        },
-      });
+      const payload = {
+        profileId,
+        firstName: document.getElementById('profile-first').value.trim(),
+        lastName: document.getElementById('profile-last').value.trim(),
+        email: document.getElementById('profile-email').value.trim(),
+        properties,
+      };
+      await runSdkCall('identify', (sdk) => sdk.identify(payload), payload);
     });
 
     document.getElementById('btn-increment').addEventListener('click', async () => {
@@ -458,10 +533,8 @@ export function renderTestbedHtml(): string {
         setStatus('请填写用户 ID (profileId)', 'err');
         return;
       }
-      await sendTrackPayload({
-        type: 'increment',
-        payload: { profileId, property: 'logins', value: 1 },
-      });
+      const payload = { profileId, property: 'logins', value: 1 };
+      await runSdkCall('increment', (sdk) => sdk.increment(payload), payload);
     });
 
     document.getElementById('btn-clear-log').addEventListener('click', () => {

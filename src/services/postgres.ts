@@ -39,6 +39,7 @@ function pgEnv(paths: RuntimePaths): Record<string, string> {
     ...process.env,
     LC_ALL: 'C',
     LANG: 'C',
+    TZ: 'UTC',
     LD_LIBRARY_PATH: existingLd ? `${libDir}:${existingLd}` : libDir,
   } as Record<string, string>;
 }

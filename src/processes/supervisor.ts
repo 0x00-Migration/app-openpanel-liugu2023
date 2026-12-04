@@ -58,6 +58,7 @@ export async function startOpenPanelProcesses(opts: {
 
   const sharedBackendEnv: Record<string, string> = {
     ...cleanBaseEnv,
+    TZ: 'UTC',
     NODE_ENV: 'production',
     SELF_HOSTED: 'true',
     DATABASE_URL: databaseUrl,

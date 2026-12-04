@@ -1,3 +1,8 @@
+import {
+  extractTrackSummary,
+  recordTrackCapture,
+} from './features/event-inspector';
+
 export interface ActionContext {
   apiBaseUrl: string;
   publicOrigin: string;
@@ -209,7 +214,10 @@ export async function executeAction(
               ctx.cookieHeader
             )
           : await callTrpcMutation<{
-              project: { id: string; organizationId: string };
+              id: string;
+              projectId?: string;
+              organizationId: string;
+              project?: { id: string; organizationId: string };
               client?: { id: string };
             }>(
               ctx.apiBaseUrl,
@@ -228,9 +236,13 @@ export async function executeAction(
               },
               ctx.cookieHeader
             ).then((r) => ({
-              id: r.project.id,
-              organizationId: r.project.organizationId,
-              clients: r.client ? [r.client] : [],
+              id: r.projectId ?? r.project?.id ?? r.id,
+              organizationId: r.organizationId ?? r.project?.organizationId ?? '',
+              clients: r.client
+                ? [r.client]
+                : r.projectId
+                  ? [{ id: r.id }]
+                  : [],
             }));
 
         const resolvedOrgId = created.organizationId || orgId || '';
@@ -320,25 +332,48 @@ export async function executeAction(
           };
         }
 
+        const startedAt = performance.now();
         const trackRes = await fetch(`${ctx.apiBaseUrl}/track`, {
           method: 'POST',
           headers: {
             'content-type': 'application/json',
             origin: ctx.publicOrigin,
             'openpanel-client-id': clientId,
-            'openpanel-sdk-name': 'dopame-testbed',
+            'openpanel-sdk-name': 'dopame-action',
             'openpanel-sdk-version': '1.0.0',
             'user-agent':
               'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
           },
           body: JSON.stringify(body),
         });
-        const resJson = await trackRes.json().catch(() => ({}));
+        const durationMs = Math.round(performance.now() - startedAt);
+        const respText = await trackRes.text();
+        let resJson: Record<string, unknown> = {};
+        try {
+          resJson = JSON.parse(respText);
+        } catch {
+          resJson = {};
+        }
+        const summary = extractTrackSummary(body);
+        recordTrackCapture({
+          method: 'POST',
+          path: '/track (action)',
+          clientId,
+          origin: ctx.publicOrigin,
+          eventType: summary.eventType,
+          eventName: summary.eventName,
+          profileId: summary.profileId,
+          status: trackRes.status,
+          durationMs,
+          requestBody: body,
+          responseBody: Object.keys(resJson).length > 0 ? resJson : respText,
+          error: trackRes.ok ? undefined : respText.slice(0, 300),
+        });
         if (!trackRes.ok) {
           return {
             error: {
               code: 'track_failed',
-              message: JSON.stringify(resJson),
+              message: respText || JSON.stringify(resJson),
             },
           };
         }
@@ -346,8 +381,8 @@ export async function executeAction(
           ok: true,
           output: {
             status: trackRes.status,
-            deviceId: resJson.deviceId ?? '',
-            sessionId: resJson.sessionId ?? '',
+            deviceId: typeof resJson.deviceId === 'string' ? resJson.deviceId : '',
+            sessionId: typeof resJson.sessionId === 'string' ? resJson.sessionId : '',
           },
         };
       }
@@ -357,32 +392,45 @@ export async function executeAction(
           ctx,
           typeof args.projectId === 'string' ? args.projectId : undefined
         );
-        const [onlineCount, recentEvents, recentSessions] = await Promise.all([
-          callTrpcQuery<number>(
-            ctx.apiBaseUrl,
-            'realtime.onlineCount',
-            { projectId: proj.id },
-            ctx.cookieHeader
-          ).catch(() => 0),
-          callTrpcQuery<unknown[]>(
-            ctx.apiBaseUrl,
-            'realtime.activeSessions',
-            { projectId: proj.id },
-            ctx.cookieHeader
-          ).catch(() => []),
-          callTrpcQuery<unknown[]>(
-            ctx.apiBaseUrl,
-            'realtime.recentSessions',
-            { projectId: proj.id },
-            ctx.cookieHeader
-          ).catch(() => []),
-        ]);
+        const [onlineCount, eventPage, activeSessions, recentSessions] =
+          await Promise.all([
+            callTrpcQuery<number>(
+              ctx.apiBaseUrl,
+              'realtime.onlineCount',
+              { projectId: proj.id },
+              ctx.cookieHeader
+            ).catch(() => 0),
+            callTrpcQuery<{ data?: unknown[] } | unknown[]>(
+              ctx.apiBaseUrl,
+              'event.events',
+              { projectId: proj.id, filters: [] },
+              ctx.cookieHeader
+            ).catch(() => ({ data: [] })),
+            callTrpcQuery<unknown[]>(
+              ctx.apiBaseUrl,
+              'realtime.activeSessions',
+              { projectId: proj.id },
+              ctx.cookieHeader
+            ).catch(() => []),
+            callTrpcQuery<unknown[]>(
+              ctx.apiBaseUrl,
+              'realtime.recentSessions',
+              { projectId: proj.id },
+              ctx.cookieHeader
+            ).catch(() => []),
+          ]);
+        const eventsList = Array.isArray(eventPage)
+          ? eventPage
+          : Array.isArray(eventPage?.data)
+            ? eventPage.data
+            : [];
         return {
           ok: true,
           output: {
             projectId: proj.id,
             onlineCount: Number(onlineCount ?? 0) || 0,
-            recentEvents: Array.isArray(recentEvents) ? recentEvents : [],
+            recentEvents: eventsList.slice(0, 20),
+            activeSessions: Array.isArray(activeSessions) ? activeSessions : [],
             recentSessions: Array.isArray(recentSessions) ? recentSessions : [],
           },
         };

@@ -258,6 +258,10 @@
                   "minimum": 0,
                   "maximum": 65535
                 },
+                "lifetime": {
+                  "type": "string",
+                  "enum": ["window", "app"]
+                },
                 "files": {
                   "type": "array",
                   "items": {

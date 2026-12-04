@@ -2,9 +2,9 @@
 /**
  * End-to-end verification harness for OpenPanel for Dopame OS.
  * Boots `src/server.ts` against a prepared `runtime/` directory using isolated
- * temp data & socket directories, verifies all 4 core checklist items, all 6
- * Dopame actions, the embedded SDK test page, analytics export, and full data
- * persistence across a clean SIGTERM restart.
+ * temp data & socket directories, verifies all 4 core checklist items, retention
+ * cohort queries, all 7 Dopame actions, the embedded SDK test page, analytics
+ * export, and full data persistence across a clean SIGTERM restart.
  */
 
 import fs from 'node:fs';
@@ -179,29 +179,21 @@ async function main() {
     assert(signUp.status === 200, `sign-up failed: ${signUp.status} ${signUp.text}`);
     assert(cookieJar.size > 0, 'Expected auth session cookie');
 
-    // Create first organization + project (matches UI onboarding flow)
-    const createOrgProj = await req(
-      'POST',
-      '/_api/trpc/onboarding.project',
-      {
-        json: {
-          organization: 'Acme Analytics',
-          project: 'Demo Store',
-          domain: 'http://acde.local',
-          cors: ['http://acde.local'],
-          website: true,
-          app: false,
-          backend: false,
-        },
-      },
-      { origin: 'http://acde.local' }
-    );
-    console.log(
-      `POST onboarding.project -> ${createOrgProj.status} ${createOrgProj.text.slice(0, 300)}`
-    );
+    // Create first organization + project via create_project action (exercises onboarding.project branch)
+    const createProj1 = await req('POST', '/_acde/api/actions/create_project', {
+      organization: 'Acme Analytics',
+      name: 'Demo Store',
+      domain: 'http://acde.local',
+      type: 'website',
+    });
+    const proj1Data = JSON.parse(createProj1.text);
+    console.log('ACTION create_project (first/onboarding):', JSON.stringify(proj1Data));
     assert(
-      createOrgProj.status === 200,
-      `onboarding.project failed: ${createOrgProj.status} ${createOrgProj.text}`
+      createProj1.status === 200 &&
+        proj1Data.ok === true &&
+        proj1Data.output.projectId &&
+        proj1Data.output.clientId,
+      `create_project (first) failed: ${createProj1.status} ${createProj1.text}`
     );
 
     const listAct = await req('POST', '/_acde/api/actions/list_projects', {});
@@ -290,10 +282,21 @@ async function main() {
     console.log('ACTION get_realtime_stats:', JSON.stringify(rtData).slice(0, 600));
     assert(rtData.ok === true, `get_realtime_stats failed: ${rtRes.text}`);
     assert(
-      rtData.output.onlineCount >= 1 ||
-        rtData.output.recentEvents.length >= 1 ||
-        rtData.output.recentSessions.length >= 1,
-      `Realtime stats were empty: ${rtRes.text}`
+      Array.isArray(rtData.output.recentEvents) &&
+        rtData.output.recentEvents.length >= 1,
+      `Realtime recentEvents were empty: ${rtRes.text}`
+    );
+    assert(
+      rtData.output.onlineCount >= 1,
+      `Expected onlineCount >= 1 (check ClickHouse UTC timezone!): ${rtRes.text}`
+    );
+
+    // Verify track_test_event actions are captured in Live Event Inspector
+    const actInsp = await req('GET', '/_acde/api/inspector?search=checkout_completed');
+    const actInspData = JSON.parse(actInsp.text);
+    assert(
+      actInsp.status === 200 && actInspData.captures.length >= 1,
+      `Expected track_test_event to appear in inspector: ${actInsp.text}`
     );
 
     console.log('\n=== PHASE 4: CORE #3 TWO-STEP FUNNEL REPORT ===');
@@ -345,6 +348,32 @@ async function main() {
     assert(
       chartRes.status === 200,
       `Funnel chart query failed: ${chartRes.status} ${chartRes.text}`
+    );
+
+    // Query ClickHouse retention cohort engine via chart.cohort
+    const retentionInput = encodeURIComponent(
+      JSON.stringify({
+        json: {
+          projectId,
+          firstEvent: ['view_product'],
+          secondEvent: ['checkout_completed'],
+          criteria: 'on_or_after',
+          interval: 'day',
+          range: '7d',
+          filters: [],
+        },
+      })
+    );
+    const retentionRes = await req(
+      'GET',
+      `/_api/trpc/chart.cohort?input=${retentionInput}`
+    );
+    console.log(
+      `QUERY chart.cohort (retention) -> ${retentionRes.status} ${retentionRes.text.slice(0, 600)}`
+    );
+    assert(
+      retentionRes.status === 200,
+      `Retention cohort query failed: ${retentionRes.status} ${retentionRes.text}`
     );
 
     console.log('\n=== PHASE 5: CORE #4 USER PROFILE ===');

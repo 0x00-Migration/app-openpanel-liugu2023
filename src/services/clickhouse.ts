@@ -52,6 +52,7 @@ function buildClickHouseConfigXml(opts: {
     </user_directories>
     <default_profile>default</default_profile>
     <default_database>default</default_database>
+    <timezone>UTC</timezone>
     <mlock_executable>false</mlock_executable>
     <macros>
         <shard>1</shard>
@@ -139,6 +140,7 @@ export async function startClickHouse(
     [chBin, 'server', `--config-file=${configPath}`],
     {
       cwd: chDataDir,
+      env: { ...process.env, TZ: 'UTC' },
       stdout: 'pipe',
       stderr: 'pipe',
     }

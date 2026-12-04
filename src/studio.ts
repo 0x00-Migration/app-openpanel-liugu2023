@@ -243,6 +243,15 @@ export function renderStudioHtml(): string {
     let projects = [];
     let lastSqlCsv = '';
 
+    function escapeHtml(text) {
+      return String(text ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+    }
+
     function currentProject() {
       return projects.find((p) => p.id === projectSelect.value) || projects[0] || null;
     }
@@ -299,7 +308,16 @@ export function renderStudioHtml(): string {
           return;
         }
         projectSelect.innerHTML = projects
-          .map((p) => '<option value="' + p.id + '">' + p.organizationName + ' / ' + p.name + '</option>')
+          .map(
+            (p) =>
+              '<option value="' +
+              escapeHtml(p.id) +
+              '">' +
+              escapeHtml(p.organizationName) +
+              ' / ' +
+              escapeHtml(p.name) +
+              '</option>'
+          )
           .join('');
         onProjectChange();
       } catch (err) {
@@ -334,13 +352,14 @@ export function renderStudioHtml(): string {
       }
       tbody.innerHTML = cachedCaptures.map((c) => {
         const ok = c.status >= 200 && c.status < 300;
+        const safeId = escapeHtml(c.id);
         return '<tr>' +
-          '<td>' + new Date(c.timestamp).toLocaleTimeString() + '</td>' +
-          '<td class="' + (ok ? 'badge-ok' : 'badge-err') + '">' + c.status + '</td>' +
-          '<td>' + c.durationMs + ' ms</td>' +
-          '<td><code>' + c.eventType + '</code> · <strong>' + (c.eventName || '-') + '</strong></td>' +
-          '<td>' + (c.profileId || '-') + '</td>' +
-          '<td><button type="button" data-detail="' + c.id + '">查看详情</button> <button type="button" data-replay="' + c.id + '">重放</button></td>' +
+          '<td>' + escapeHtml(new Date(c.timestamp).toLocaleTimeString()) + '</td>' +
+          '<td class="' + (ok ? 'badge-ok' : 'badge-err') + '">' + escapeHtml(c.status) + '</td>' +
+          '<td>' + escapeHtml(c.durationMs) + ' ms</td>' +
+          '<td><code>' + escapeHtml(c.eventType) + '</code> · <strong>' + escapeHtml(c.eventName || '-') + '</strong></td>' +
+          '<td>' + escapeHtml(c.profileId || '-') + '</td>' +
+          '<td><button type="button" data-detail="' + safeId + '">查看详情</button> <button type="button" data-replay="' + safeId + '">重放</button></td>' +
           '</tr>';
       }).join('');
     }
@@ -454,11 +473,11 @@ export function renderStudioHtml(): string {
       statusEl.textContent = '查询成功：返回 ' + data.rowCount + ' 行，耗时 ' + data.elapsedMs + ' ms。';
       const thead = document.querySelector('#sql-result-table thead');
       const tbody = document.querySelector('#sql-result-table tbody');
-      thead.innerHTML = '<tr>' + (data.columns || []).map((c) => '<th>' + c + '</th>').join('') + '</tr>';
+      thead.innerHTML = '<tr>' + (data.columns || []).map((c) => '<th>' + escapeHtml(c) + '</th>').join('') + '</tr>';
       tbody.innerHTML = (data.rows || []).map((r) => '<tr>' + (data.columns || []).map((c) => {
         const v = r[c];
         const s = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v ?? '');
-        return '<td>' + s.replace(/</g, '&lt;') + '</td>';
+        return '<td>' + escapeHtml(s) + '</td>';
       }).join('') + '</tr>').join('');
     });
     document.getElementById('btn-sql-export-csv').addEventListener('click', async () => {

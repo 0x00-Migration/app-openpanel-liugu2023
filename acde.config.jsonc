@@ -137,6 +137,7 @@
           "projectId": { "type": "string" },
           "onlineCount": { "type": "number" },
           "recentEvents": { "type": "array" },
+          "activeSessions": { "type": "array" },
           "recentSessions": { "type": "array" }
         }
       },
