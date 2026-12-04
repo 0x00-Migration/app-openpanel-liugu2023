@@ -145,7 +145,7 @@ function renderBootPage(): string {
     .err { color: #f87171; white-space: pre-wrap; margin-top: 12px; font-size: 12px; }
   </style>
 </head>
-<body>
+<body data-acde-booting="1">
   <main class="box" role="status" aria-live="polite">
     <h1>OpenPanel 正在启动</h1>
     <p>首次启动会初始化随包的 PostgreSQL、Redis、ClickHouse 与数据库迁移，完成后自动进入控制台。</p>
@@ -163,14 +163,17 @@ function renderBootPage(): string {
           return;
         }
         if (data.phase === 'ready') {
-          window.location.reload();
-          return;
+          if (!window.__OPENPANEL_ACTIVE_ACTIONS__) {
+            window.location.reload();
+            return;
+          }
         }
       } catch {}
       setTimeout(poll, 700);
     }
     setTimeout(poll, 700);
   </script>
+  ${OVERLAY_SCRIPT_TAG}
 </body>
 </html>`;
 }

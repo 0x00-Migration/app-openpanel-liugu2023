@@ -79,8 +79,9 @@ acdev check --platform linux
 acdev build
 ```
 
+> 干净 Dopame OS 1.2.3 下的预期行为：装好应用直接打开即可使用，无需手动装依赖、改配置或敲命令；首次冷启动约 15–30 秒自动解压运行时并初始化 PostgreSQL / Redis / ClickHouse 与迁移，完成后自动进入控制台，后续重开直接复用 `$ACDE_APP_DATA` 持久化数据与已解压运行时。
 > 如需跳过或强制重建随包运行时，可设置 `SKIP_PREPARE_RUNTIME=1` 或 `FORCE_PREPARE_RUNTIME=1 bun run prepare-runtime`。
-> 本地端到端自测（不依赖桌面窗口，完整验证 4 条核心功能 + 6 个总管 action + 重启数据持久化）：
+> 本地端到端自测（不依赖桌面窗口，完整验证 4 条核心功能 + 7 个总管 action 链路 + 4 个新功能 + 重启数据持久化）：
 > ```sh
 > bun run scripts/verify-e2e.ts
 > ```
@@ -133,14 +134,14 @@ acdev build
 - **总管能操作**：
   - 通过 `patches/0005-a11y-semantic-labels.patch` 为 OpenPanel 控制台的可点击表格行（用户画像列表等）补齐 `role="button"`、`tabIndex`、键盘操作与包含姓名/邮箱的 `aria-label`，并为侧边栏菜单/遮罩按钮及漏斗步骤拖拽按钮补全可读标签；
   - 内置 SDK 测试页（`/testbed`）、扩展工具箱（`/studio`）及浮层工具栏/对话框全部采用原生 `<button>`、`<a>`、`<input>`、`<select>`、`<label>`、`role="tab"`/`tabpanel`/`dialog`/`status`/`log` 与清晰中文 `aria-label`。
-- **总管能调用**（已在 `acde.config.jsonc` 的 `actions` 中按 `acdev 1.2.3` Schema 声明，并在 `/_acde/overlay.js` 通过 `acde:actions` 登记 7 个处理函数，覆盖全部 4 条核心功能）：
-  1. `register_account`：在当前窗口内注册新账号并自动登录（已存在则自动登录），写入同源 Session Cookie 并返回登录态与用户 ID。
-  2. `list_projects`（只读）：列出当前已登录账号下的组织、项目及 `clientId`。
-  3. `create_project`：在当前组织（首次使用自动新建组织）下创建项目并返回 `projectId`、`organizationId`、`clientId`、`dashboardPath`。
-  4. `track_test_event`：向指定项目通过真实 `/track` 接口上报 `track` 或 `identify` 事件。
-  5. `get_realtime_stats`（只读）：查询指定项目的实时在线人数、最近事件与活跃会话。
-  6. `create_funnel_report`：创建并保存多步（如两步）漏斗报表，同时计算并返回各步骤人数与转化率（`funnelSummary`）及打开路径。
-  7. `get_user_profile`（只读）：查看指定 `profileId` 的完整画像、指标与页面路径，或不传 `profileId` 时列出已识别用户列表。
+- **总管能调用**（已在 `acde.config.jsonc` 的 `actions` 中按 `acdev 1.2.3` Schema 声明，并在启动页与所有业务页的 `/_acde/overlay.js` 中通过 `acde:actions` 尽早登记全部 7 个处理函数，冷启动时自动等待服务就绪并回报进度，覆盖全部 4 条核心功能）：
+  1. `register_account`：在当前窗口内注册新账号并自动登录（已存在则自动登录），写入同源 Session Cookie 并返回登录态与用户 ID。示例调用：*“帮我在 OpenPanel 用 `demo@example.com` 注册并登录一个账号”*。
+  2. `list_projects`（只读）：列出当前已登录账号下的组织、项目及 `clientId`。示例调用：*“列出 OpenPanel 里我当前有哪些项目和它们的 clientId”*。
+  3. `create_project`：在当前组织（首次使用自动新建组织）下创建项目并返回 `projectId`、`organizationId`、`clientId`、`dashboardPath`。示例调用：*“在 OpenPanel 新建一个叫 Demo Store 的网站项目”*。
+  4. `track_test_event`：向指定项目通过真实 `/track` 接口上报 `track` 或 `identify` 事件。示例调用：*“给 Demo Store 项目上报一条 `view_product` 事件，并识别用户 `user_alice_001`”*。
+  5. `get_realtime_stats`（只读）：查询指定项目的实时在线人数、最近事件与活跃会话。示例调用：*“查看 OpenPanel 当前项目的实时在线访客和最近事件”*。
+  6. `create_funnel_report`：创建并保存多步（如两步）漏斗报表，同时计算并返回各步骤人数与转化率（`funnelSummary`）及打开路径。示例调用：*“在 OpenPanel 建一个从 `view_product` 到 `checkout_completed` 的两步漏斗报表”*。
+  7. `get_user_profile`（只读）：查看指定 `profileId` 的完整画像、指标与页面路径，或不传 `profileId` 时列出已识别用户列表。示例调用：*“查看 OpenPanel 中用户 `user_alice_001` 的完整画像和属性”*。
 
 ## 已知差异与说明
 

@@ -270,8 +270,8 @@ export function renderStudioHtml(): string {
       try {
         const fsMod = await import('acde:fs');
         const acdeFs = fsMod?.fs ?? fsMod?.default;
-        if (acdeFs && typeof acdeFs.writeText === 'function') {
-          await acdeFs.writeText('private', filename, content);
+        if (acdeFs && typeof acdeFs.writeFile === 'function') {
+          await acdeFs.writeFile('private', filename, content);
           return '已通过 acde:fs 保存至 private/' + filename;
         }
       } catch {}

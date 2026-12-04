@@ -4,6 +4,74 @@ export function renderOverlayJs(): string {
 (async () => {
   if (window.__OPENPANEL_DOPAME_OVERLAY__) return;
   window.__OPENPANEL_DOPAME_OVERLAY__ = true;
+  window.__OPENPANEL_ACTIVE_ACTIONS__ = 0;
+
+  function sleepAbortable(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason || new DOMException('Aborted', 'AbortError'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  // Ensures cold-start action invocations wait cleanly until PG/Redis/ClickHouse/OpenPanel are ready
+  async function waitForBackendReady(call) {
+    const deadline = Date.now() + 120_000;
+    while (Date.now() < deadline) {
+      if (call?.signal?.aborted) {
+        return { error: { code: 'aborted', message: 'Action was cancelled' } };
+      }
+      try {
+        const res = await fetch('/_acde/status', { signal: call?.signal });
+        const status = await res.json().catch(() => null);
+        if (status?.phase === 'ready') return null;
+        if (status?.phase === 'error') {
+          return {
+            error: {
+              code: 'boot_failed',
+              message: status.error || status.message || 'OpenPanel failed to start',
+            },
+          };
+        }
+        if (typeof call?.progress === 'function') {
+          try {
+            call.progress(0.1, status?.message || 'OpenPanel 正在启动...');
+          } catch {}
+        }
+      } catch (err) {
+        if (call?.signal?.aborted) {
+          return { error: { code: 'aborted', message: 'Action was cancelled' } };
+        }
+      }
+      try {
+        await sleepAbortable(500, call?.signal);
+      } catch {
+        return { error: { code: 'aborted', message: 'Action was cancelled' } };
+      }
+    }
+    return { error: { code: 'boot_timeout', message: 'Timed out waiting for OpenPanel to start' } };
+  }
+
+  async function withReadyAction(call, fn) {
+    window.__OPENPANEL_ACTIVE_ACTIONS__ = (window.__OPENPANEL_ACTIVE_ACTIONS__ || 0) + 1;
+    try {
+      const notReady = await waitForBackendReady(call);
+      if (notReady) return notReady;
+      return await fn();
+    } finally {
+      window.__OPENPANEL_ACTIVE_ACTIONS__ = Math.max(0, (window.__OPENPANEL_ACTIVE_ACTIONS__ || 1) - 1);
+    }
+  }
 
   // 1. Register Dopame OS 总管 AI actions (acde:actions)
   const BACKEND_ACTIONS = [
@@ -20,101 +88,105 @@ export function renderOverlayJs(): string {
     const actionsApi = mod?.actions ?? mod?.default;
     if (actionsApi && typeof actionsApi.handle === 'function') {
       // register_account runs directly in the page so better-auth sets the session cookie on http://acde.local
-      actionsApi.handle('register_account', async (args, call) => {
-        const email = typeof args?.email === 'string' ? args.email.trim() : '';
-        const password = typeof args?.password === 'string' ? args.password : '';
-        const firstName =
-          typeof args?.firstName === 'string' && args.firstName.trim()
-            ? args.firstName.trim()
-            : 'OpenPanel';
-        const lastName =
-          typeof args?.lastName === 'string' && args.lastName.trim()
-            ? args.lastName.trim()
-            : 'User';
-        if (!email || password.length < 8) {
-          return {
-            error: {
-              code: 'bad_args',
-              message: 'email is required and password must be at least 8 characters',
-            },
-          };
-        }
-        try {
-          const signUpRes = await fetch('/_api/api/auth/sign-up/email', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            credentials: 'include',
-            signal: call?.signal,
-            body: JSON.stringify({
-              email,
-              password,
-              name: firstName + ' ' + lastName,
-              firstName,
-              lastName,
-            }),
-          });
-          if (signUpRes.ok) {
-            const data = await signUpRes.json().catch(() => ({}));
+      actionsApi.handle('register_account', (args, call) =>
+        withReadyAction(call, async () => {
+          const email = typeof args?.email === 'string' ? args.email.trim() : '';
+          const password = typeof args?.password === 'string' ? args.password : '';
+          const firstName =
+            typeof args?.firstName === 'string' && args.firstName.trim()
+              ? args.firstName.trim()
+              : 'OpenPanel';
+          const lastName =
+            typeof args?.lastName === 'string' && args.lastName.trim()
+              ? args.lastName.trim()
+              : 'User';
+          if (!email || password.length < 8) {
+            return {
+              error: {
+                code: 'bad_args',
+                message: 'email is required and password must be at least 8 characters',
+              },
+            };
+          }
+          try {
+            const signUpRes = await fetch('/_api/api/auth/sign-up/email', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              credentials: 'include',
+              signal: call?.signal,
+              body: JSON.stringify({
+                email,
+                password,
+                name: firstName + ' ' + lastName,
+                firstName,
+                lastName,
+              }),
+            });
+            if (signUpRes.ok) {
+              const data = await signUpRes.json().catch(() => ({}));
+              return {
+                ok: true,
+                output: {
+                  signedIn: true,
+                  mode: 'sign_up',
+                  email,
+                  userId: data?.user?.id ?? '',
+                },
+              };
+            }
+            // Fallback to sign-in when the account already exists
+            const signInRes = await fetch('/_api/api/auth/sign-in/email', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              credentials: 'include',
+              signal: call?.signal,
+              body: JSON.stringify({ email, password }),
+            });
+            const data = await signInRes.json().catch(() => ({}));
+            if (!signInRes.ok) {
+              return {
+                error: {
+                  code: 'auth_failed',
+                  message: JSON.stringify(data || 'Sign up and sign in failed'),
+                },
+              };
+            }
             return {
               ok: true,
               output: {
                 signedIn: true,
-                mode: 'sign_up',
+                mode: 'sign_in',
                 email,
                 userId: data?.user?.id ?? '',
               },
             };
-          }
-          // Fallback to sign-in when the account already exists
-          const signInRes = await fetch('/_api/api/auth/sign-in/email', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            credentials: 'include',
-            signal: call?.signal,
-            body: JSON.stringify({ email, password }),
-          });
-          const data = await signInRes.json().catch(() => ({}));
-          if (!signInRes.ok) {
-            return {
-              error: {
-                code: 'auth_failed',
-                message: JSON.stringify(data || 'Sign up and sign in failed'),
-              },
-            };
-          }
-          return {
-            ok: true,
-            output: {
-              signedIn: true,
-              mode: 'sign_in',
-              email,
-              userId: data?.user?.id ?? '',
-            },
-          };
-        } catch (err) {
-          return { error: { code: 'network_error', message: err?.message || String(err) } };
-        }
-      });
-
-      for (const actionName of BACKEND_ACTIONS) {
-        actionsApi.handle(actionName, async (args, call) => {
-          try {
-            const res = await fetch('/_acde/api/actions/' + encodeURIComponent(actionName), {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              credentials: 'include',
-              body: JSON.stringify(args ?? {}),
-              signal: call?.signal,
-            });
-            const data = await res.json().catch(() => null);
-            if (!res.ok || !data) {
-              return { error: { code: 'http_' + res.status, message: JSON.stringify(data || 'Request failed') } };
-            }
-            return data;
           } catch (err) {
             return { error: { code: 'network_error', message: err?.message || String(err) } };
           }
-        });
+        })
+      );
+
+      for (const actionName of BACKEND_ACTIONS) {
+        actionsApi.handle(actionName, (args, call) =>
+          withReadyAction(call, async () => {
+            try {
+              const res = await fetch('/_acde/api/actions/' + encodeURIComponent(actionName), {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify(args ?? {}),
+                signal: call?.signal,
+              });
+              const data = await res.json().catch(() => null);
+              if (!res.ok || !data) {
+                return { error: { code: 'http_' + res.status, message: JSON.stringify(data || 'Request failed') } };
+              }
+              return data;
+            } catch (err) {
+              return { error: { code: 'network_error', message: err?.message || String(err) } };
+            }
+          })
+        );
       }
     }
   } catch {
@@ -138,9 +210,9 @@ export function renderOverlayJs(): string {
     return origOpen(url, target, features);
   };
 
-  // 3. Inject accessible Dopame OS floating toolbar & dialogs
+  // 3. Inject accessible Dopame OS floating toolbar & dialogs (skipped on boot splash)
   function mountToolbar() {
-    if (!document.body || document.getElementById('dopame-openpanel-bar')) return;
+    if (!document.body || document.body.dataset.acdeBooting === '1' || document.getElementById('dopame-openpanel-bar')) return;
 
     const style = document.createElement('style');
     style.textContent = \`
@@ -347,8 +419,8 @@ export function renderOverlayJs(): string {
         try {
           const fsMod = await import('acde:fs');
           const acdeFs = fsMod?.fs ?? fsMod?.default;
-          if (acdeFs && typeof acdeFs.writeText === 'function') {
-            await acdeFs.writeText('private', filename, text);
+          if (acdeFs && typeof acdeFs.writeFile === 'function') {
+            await acdeFs.writeFile('private', filename, text);
             msgEl.style.color = '#34d399';
             msgEl.textContent = '已保存到应用私有目录: private/' + filename;
             return;

@@ -174,6 +174,7 @@ export async function startOpenPanelProcesses(opts: {
   const apiBaseUrl = `http://127.0.0.1:${apiPort}`;
   const dashboardBaseUrl = `http://127.0.0.1:${dashboardPort}`;
 
+  // Wait for worker & API first so Dashboard's /login SSR probe never hits a transient ECONNREFUSED
   await Promise.all([
     waitFor(
       'OpenPanel worker readiness',
@@ -187,18 +188,18 @@ export async function startOpenPanelProcesses(opts: {
       60_000,
       400
     ),
-    waitFor(
-      'OpenPanel Dashboard readiness',
-      async () => {
-        const res = await fetch(`${dashboardBaseUrl}/login`, {
-          redirect: 'manual',
-        });
-        return res.status >= 200 && res.status < 500;
-      },
-      60_000,
-      400
-    ),
   ]);
+  await waitFor(
+    'OpenPanel Dashboard readiness',
+    async () => {
+      const res = await fetch(`${dashboardBaseUrl}/login`, {
+        redirect: 'manual',
+      });
+      return res.status >= 200 && res.status < 500;
+    },
+    60_000,
+    400
+  );
 
   // Wait for all ClickHouse code migrations (through the latest ai_events table) to complete
   onStatus?.('Waiting for ClickHouse schema migrations...');
