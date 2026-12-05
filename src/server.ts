@@ -50,6 +50,17 @@ let redisHandle: RedisHandle | null = null;
 let chHandle: ClickHouseHandle | null = null;
 let opProcs: OpenPanelProcesses | null = null;
 let shuttingDown = false;
+const recentApiErrors: Array<{ at: string; path: string; status: number; body: string }> = [];
+
+function recordApiError(reqPath: string, status: number, body: string) {
+  recentApiErrors.unshift({
+    at: new Date().toISOString(),
+    path: reqPath,
+    status,
+    body: body.slice(0, 400),
+  });
+  if (recentApiErrors.length > 10) recentApiErrors.length = 10;
+}
 
 function getServiceStatus() {
   return {
@@ -60,6 +71,7 @@ function getServiceStatus() {
     readyAt: bootState.readyAt,
     dataDir: paths.dataDir,
     socketsDir: paths.socketsDir,
+    recentApiErrors,
     services: {
       postgres: pgHandle
         ? { status: 'running', pid: pgHandle.pid, transport: 'AF_UNIX (.s.PGSQL.5432)' }
@@ -153,25 +165,147 @@ function renderBootPage(): string {
     <div id="err-msg" class="err">${escapeHtml(bootState.error ?? '')}</div>
   </main>
   <script>
-    async function poll() {
-      try {
-        const res = await fetch('/_acde/status');
-        const data = await res.json();
-        document.getElementById('status-msg').textContent = data.message || data.phase;
-        if (data.error) {
-          document.getElementById('err-msg').textContent = data.error;
-          return;
+    (function () {
+      function loadScriptSequential(spec, host) {
+        return new Promise((resolve) => {
+          const s = document.createElement('script');
+          if (spec.type) s.type = spec.type;
+          if (spec.noModule) s.noModule = true;
+          if (spec.crossOrigin) s.crossOrigin = spec.crossOrigin;
+          if (spec.src) {
+            s.src = spec.src;
+            s.async = false;
+            s.onload = () => resolve();
+            s.onerror = () => resolve();
+            host.appendChild(s);
+          } else {
+            const raw = (spec.text || '').trim();
+            if (!raw) {
+              resolve();
+              return;
+            }
+            s.textContent = raw;
+            host.appendChild(s);
+            resolve();
+          }
+        });
+      }
+
+      // Soft-mount OpenPanel Dashboard directly into the top-level document via fetch +
+      // history.replaceState so acdes 1.2.3 never sends SIGTERM on top-level reload/navigation.
+      async function softMountApp(targetUrl) {
+        const res = await fetch(targetUrl || '/', {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { Accept: 'text/html,application/xhtml+xml' },
+        });
+        if (!res.ok && res.status !== 404) {
+          throw new Error('Failed to load OpenPanel UI (HTTP ' + res.status + ')');
         }
-        if (data.phase === 'ready') {
-          if (!window.__OPENPANEL_ACTIVE_ACTIONS__) {
-            window.location.reload();
-            return;
+        const html = await res.text();
+        const finalUrl = res.url ? new URL(res.url, window.location.origin) : new URL(targetUrl || '/', window.location.origin);
+        const finalPath = finalUrl.pathname + finalUrl.search + finalUrl.hash;
+        try {
+          window.history.replaceState(null, '', finalPath);
+        } catch {}
+
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        if (doc.documentElement) {
+          for (const attr of Array.from(doc.documentElement.attributes)) {
+            document.documentElement.setAttribute(attr.name, attr.value);
           }
         }
-      } catch {}
+
+        const headScripts = [];
+        const bodyScripts = [];
+
+        // Replace head cleanly (keep overlay script & style if present)
+        for (const child of Array.from(document.head.children)) {
+          if (child.id === 'dopame-overlay-style') continue;
+          if (child.tagName === 'SCRIPT' && (child.getAttribute('src') || '').includes('/_acde/overlay.js')) continue;
+          child.remove();
+        }
+        if (doc.head) {
+          for (const el of Array.from(doc.head.children)) {
+            if (el.tagName === 'SCRIPT') {
+              const srcAttr = el.getAttribute('src') || '';
+              if (srcAttr.includes('/_acde/overlay.js')) continue;
+              headScripts.push({
+                src: srcAttr,
+                type: el.getAttribute('type') || '',
+                noModule: el.hasAttribute('nomodule'),
+                crossOrigin: el.getAttribute('crossorigin') || '',
+                text: el.textContent || '',
+              });
+              continue;
+            }
+            document.head.appendChild(document.importNode(el, true));
+          }
+        }
+        if (doc.title) document.title = doc.title;
+
+        // Replace body cleanly so TanStack Start hydrates document directly
+        document.body.removeAttribute('data-acde-booting');
+        if (doc.body) {
+          for (const attr of Array.from(document.body.attributes)) {
+            document.body.setAttribute(attr.name, attr.value);
+          }
+          const bodyClone = document.importNode(doc.body, true);
+          for (const el of Array.from(bodyClone.querySelectorAll('script'))) {
+            const srcAttr = el.getAttribute('src') || '';
+            if (!srcAttr.includes('/_acde/overlay.js')) {
+              bodyScripts.push({
+                src: srcAttr,
+                type: el.getAttribute('type') || '',
+                noModule: el.hasAttribute('nomodule'),
+                crossOrigin: el.getAttribute('crossorigin') || '',
+                text: el.textContent || '',
+              });
+            }
+            el.remove();
+          }
+          document.body.innerHTML = bodyClone.innerHTML;
+        }
+
+        for (const spec of headScripts) {
+          await loadScriptSequential(spec, document.head);
+        }
+        for (const spec of bodyScripts) {
+          await loadScriptSequential(spec, document.body);
+        }
+        if (typeof window.__OPENPANEL_MOUNT_TOOLBAR__ === 'function') {
+          window.__OPENPANEL_MOUNT_TOOLBAR__();
+        }
+      }
+
+      async function poll() {
+        try {
+          const res = await fetch('/_acde/status', { cache: 'no-store' });
+          const data = await res.json();
+          const msgEl = document.getElementById('status-msg');
+          if (msgEl) msgEl.textContent = data.message || data.phase;
+          const errEl = document.getElementById('err-msg');
+          if (data.error) {
+            if (errEl) errEl.textContent = data.error;
+            return;
+          }
+          if (errEl) errEl.textContent = '';
+          if (data.phase === 'ready') {
+            if (!window.__OPENPANEL_ACTIVE_ACTIONS__) {
+              await softMountApp(window.location.pathname + window.location.search + window.location.hash);
+              return;
+            }
+          }
+        } catch (err) {
+          const errEl = document.getElementById('err-msg');
+          if (errEl && err && err.message) {
+            errEl.textContent = err.message;
+          }
+        }
+        setTimeout(poll, 700);
+      }
       setTimeout(poll, 700);
-    }
-    setTimeout(poll, 700);
+    })();
   </script>
   ${OVERLAY_SCRIPT_TAG}
 </body>
@@ -217,6 +351,12 @@ async function bootStack() {
     bootState.message = '启动失败';
     bootState.error = message;
     console.error('[openpanel-boot] Boot failed:', message);
+    await Promise.allSettled([
+      opProcs?.stop(),
+      chHandle?.stop(),
+      pgHandle?.stop(),
+      redisHandle?.stop(),
+    ]);
   }
 }
 
@@ -226,7 +366,11 @@ async function proxyTrackWithCapture(
   displayPath: string
 ): Promise<Response> {
   const startedAt = performance.now();
+  const incomingOrigin = req.headers.get('origin');
   const headers = stripProxyRequestHeaders(req.headers);
+  if (incomingOrigin) {
+    headers.set('origin', PUBLIC_ORIGIN);
+  }
 
   const method = req.method.toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';
@@ -251,7 +395,7 @@ async function proxyTrackWithCapture(
       req.headers.get('openpanel-client-id') ||
       req.headers.get('mixan-client-id') ||
       '',
-    origin: req.headers.get('origin') || PUBLIC_ORIGIN,
+    origin: incomingOrigin || PUBLIC_ORIGIN,
     eventType: summary.eventType,
     eventName: summary.eventName,
     profileId: summary.profileId,
@@ -262,20 +406,60 @@ async function proxyTrackWithCapture(
     error: upstreamRes.ok ? undefined : respText.slice(0, 300),
   });
 
+  const resHeaders = stripProxyResponseHeaders(upstreamRes.headers);
+  if (incomingOrigin && resHeaders.has('access-control-allow-origin')) {
+    resHeaders.set('access-control-allow-origin', incomingOrigin);
+  }
   return new Response(respText, {
     status: upstreamRes.status,
     statusText: upstreamRes.statusText,
-    headers: stripProxyResponseHeaders(upstreamRes.headers),
+    headers: resHeaders,
   });
+}
+
+function rewriteHardNavigationsInJs(code: string): string {
+  // 1. Expose OpenPanel's TanStack Router & QueryClient on window when getRouter() runs
+  //    so soft navigation uses the live SPA router (0ms, zero double-hydration, zero SIGTERM).
+  // 2. Replace same-origin top-level window.location reloads/redirects inside OpenPanel's
+  //    auth, onboarding, logout, and share chunks with window.__OPENPANEL_SOFT_RELOAD__.
+  return code
+    .replace(
+      /return ([$\w]+)\(\{router:([$\w]+),queryClient:([$\w]+)\.queryClient\}\),\2\}/,
+      'return $1({router:$2,queryClient:$3.queryClient}),(typeof window!=="undefined"&&(window.__OPENPANEL_ROUTER__=$2,window.__OPENPANEL_QUERY_CLIENT__=$3.queryClient)),$2}'
+    )
+    .replaceAll('window.location.href="/"', 'window.__OPENPANEL_SOFT_RELOAD__("/")')
+    .replaceAll("window.location.href='/'", "window.__OPENPANEL_SOFT_RELOAD__('/')")
+    .replaceAll('window.location.href="/verify"', 'window.__OPENPANEL_SOFT_RELOAD__("/verify")')
+    .replaceAll('window.location.assign("/login")', 'window.__OPENPANEL_SOFT_RELOAD__("/login")')
+    .replaceAll(
+      'window.location.reload()',
+      'window.__OPENPANEL_SOFT_RELOAD__(window.location.pathname+window.location.search)'
+    );
 }
 
 async function proxyHttpRequest(
   req: Request,
   targetUrl: string,
-  opts: { injectOverlay?: boolean } = {}
+  opts: { injectOverlay?: boolean; rewriteJs?: boolean; normalizeOrigin?: boolean } = {}
 ): Promise<Response> {
-  // Avoid compressed body when we need to inject the overlay script into HTML
-  const headers = stripProxyRequestHeaders(req.headers, Boolean(opts.injectOverlay));
+  // Avoid compressed body when we need to inject the overlay script or rewrite JS navigations
+  const needsTransform = Boolean(opts.injectOverlay || opts.rewriteJs);
+  const incomingOrigin = req.headers.get('origin');
+  const headers = stripProxyRequestHeaders(req.headers, needsTransform);
+  if (opts.normalizeOrigin) {
+    if (incomingOrigin) {
+      headers.set('origin', PUBLIC_ORIGIN);
+    }
+    const incomingReferer = headers.get('referer');
+    if (incomingReferer) {
+      try {
+        const refUrl = new URL(incomingReferer);
+        headers.set('referer', `${PUBLIC_ORIGIN}${refUrl.pathname}${refUrl.search}`);
+      } catch {
+        // keep as-is
+      }
+    }
+  }
 
   const method = req.method.toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';
@@ -287,6 +471,18 @@ async function proxyHttpRequest(
   });
 
   const resHeaders = stripProxyResponseHeaders(upstreamRes.headers);
+  if (opts.normalizeOrigin && incomingOrigin && resHeaders.has('access-control-allow-origin')) {
+    resHeaders.set('access-control-allow-origin', incomingOrigin);
+  }
+  if (opts.normalizeOrigin && upstreamRes.status >= 400) {
+    const errText = await upstreamRes.text();
+    recordApiError(new URL(req.url).pathname, upstreamRes.status, errText);
+    return new Response(errText, {
+      status: upstreamRes.status,
+      statusText: upstreamRes.statusText,
+      headers: resHeaders,
+    });
+  }
 
   // Rewrite any internal localhost Location redirects back to same-origin paths
   const location = resHeaders.get('location');
@@ -310,6 +506,16 @@ async function proxyHttpRequest(
       }
     }
     return new Response(html, {
+      status: upstreamRes.status,
+      statusText: upstreamRes.statusText,
+      headers: resHeaders,
+    });
+  }
+
+  if (opts.rewriteJs && contentType.includes('javascript')) {
+    const js = rewriteHardNavigationsInJs(await upstreamRes.text());
+    resHeaders.set('cache-control', 'no-store');
+    return new Response(js, {
       status: upstreamRes.status,
       statusText: upstreamRes.statusText,
       headers: resHeaders,
@@ -551,10 +757,16 @@ const server = Bun.serve<WsBridgeData>({
         const snapshot = await exportProjectSnapshot(actionCtx, projectId);
         return Response.json(snapshot);
       } catch (err) {
-        return Response.json(
-          { error: err instanceof Error ? err.message : String(err) },
-          { status: 500 }
-        );
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('401') || msg.includes('Not authenticated') || msg.includes('UNAUTHORIZED')) {
+          return Response.json({
+            exportedAt: new Date().toISOString(),
+            signedIn: false,
+            serviceStatus: getServiceStatus(),
+            note: '当前尚未登录 OpenPanel，本次导出包含随包服务状态；登录并创建项目后再次导出即可包含项目、实时统计与用户画像数据。',
+          });
+        }
+        return Response.json({ error: msg }, { status: 500 });
       }
     }
 
@@ -585,7 +797,8 @@ const server = Bun.serve<WsBridgeData>({
       }
       return await proxyHttpRequest(
         req,
-        `${opProcs.apiBaseUrl}${stripped}${search}`
+        `${opProcs.apiBaseUrl}${stripped}${search}`,
+        { normalizeOrigin: true }
       );
     }
 
@@ -600,15 +813,18 @@ const server = Bun.serve<WsBridgeData>({
       }
       return await proxyHttpRequest(
         req,
-        `${opProcs.apiBaseUrl}${pathname}${search}`
+        `${opProcs.apiBaseUrl}${pathname}${search}`,
+        { normalizeOrigin: true }
       );
     }
 
-    // 7. Everything else -> OpenPanel Dashboard process (with Dopame overlay script injected)
+    // 7. Everything else -> OpenPanel Dashboard process (with Dopame overlay & soft-nav JS rewrite)
+    const isAssetJs = pathname.startsWith('/assets/') && pathname.endsWith('.js');
+    const cleanSearch = isAssetJs && search.includes('__acde_r=') ? '' : search;
     return await proxyHttpRequest(
       req,
-      `${opProcs.dashboardBaseUrl}${pathname}${search}`,
-      { injectOverlay: true }
+      `${opProcs.dashboardBaseUrl}${pathname}${cleanSearch}`,
+      { injectOverlay: true, rewriteJs: isAssetJs }
     );
   },
   websocket: {

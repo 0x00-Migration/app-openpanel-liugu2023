@@ -50,12 +50,13 @@ const ARTIFACTS = {
       '14a5cf546aee7d327a2f5b46be6c571f2f724a2b485c270d46f3e44a1ac3df18',
   },
   redis: {
-    filename: 'redis-tools-7.2.5-amd64.deb',
+    filename: 'redis-7.2.5.tar.gz',
     urls: [
-      'https://packages.redis.io/deb/pool/jammy/r/re/redis-tools_7.2.5-1rl1~jammy1_amd64.deb',
+      'https://download.redis.io/releases/redis-7.2.5.tar.gz',
+      'https://github.com/redis/redis/archive/refs/tags/7.2.5.tar.gz',
     ],
     sha256:
-      'ae7d65c18b71669d1dd28a0e81fcbf1f788f18d645c0255b5711eb518de2574c',
+      '5981179706f8391f03be91d951acafaeda91af7fac56beffb2701963103e423d',
   },
   clickhouse: {
     filename: 'clickhouse-26.1.3.52-amd64.tgz',
@@ -161,35 +162,56 @@ with tarfile.open(fileobj=io.BytesIO(data), mode='r:xz') as t:
     ]);
   }
 
-  // 2. Redis 7.2.5 (redis-check-rdb is the multi-call redis-server binary)
+  // 2. Redis 7.2.5 (compiled with BUILD_TLS=no USE_SYSTEMD=no so it links only glibc,
+  //    plus OpenSSL 3 fallback libs in redis/lib for Prisma query engine portability)
   if (!fs.existsSync(path.join(rdDir, 'redis-server'))) {
-    const rdDeb = await downloadVerified(ARTIFACTS.redis);
-    const tmpRd = path.join(STAGE_DIR, 'redis-extract');
+    const rdSrcTar = await downloadVerified(ARTIFACTS.redis);
+    const tmpRd = path.join(STAGE_DIR, 'redis-build');
     fs.rmSync(tmpRd, { recursive: true, force: true });
     fs.mkdirSync(tmpRd, { recursive: true });
-    if (Bun.which('dpkg-deb')) {
-      run(['dpkg-deb', '-x', rdDeb, tmpRd]);
-    } else {
-      // Portable fallback for non-Debian hosts: extract data.tar.* from ar archive
-      run(['ar', 'x', rdDeb], { cwd: tmpRd });
-      const dataTar = fs
-        .readdirSync(tmpRd)
-        .find((f) => f.startsWith('data.tar'));
-      if (!dataTar) {
-        throw new Error('Could not find data.tar.* inside Redis .deb archive');
-      }
-      run(['tar', '-xf', dataTar, '-C', tmpRd], { cwd: tmpRd });
-    }
+    run(['tar', '-xzf', rdSrcTar, '-C', tmpRd]);
+    const srcSubdir = path.join(tmpRd, 'redis-7.2.5', 'src');
+    const jobs = String(Math.max(1, os.cpus().length));
+    run(
+      [
+        'make',
+        '-C',
+        srcSubdir,
+        `-j${jobs}`,
+        'BUILD_TLS=no',
+        'USE_SYSTEMD=no',
+        'MALLOC=libc',
+        'redis-server',
+        'redis-cli',
+      ]
+    );
     fs.copyFileSync(
-      path.join(tmpRd, 'usr', 'bin', 'redis-check-rdb'),
+      path.join(srcSubdir, 'redis-server'),
       path.join(rdDir, 'redis-server')
     );
     fs.copyFileSync(
-      path.join(tmpRd, 'usr', 'bin', 'redis-cli'),
+      path.join(srcSubdir, 'redis-cli'),
       path.join(rdDir, 'redis-cli')
     );
+    if (Bun.which('strip')) {
+      run(['strip', path.join(rdDir, 'redis-server'), path.join(rdDir, 'redis-cli')]);
+    }
     fs.chmodSync(path.join(rdDir, 'redis-server'), 0o755);
     fs.chmodSync(path.join(rdDir, 'redis-cli'), 0o755);
+
+    const rdLibDir = path.join(rdDir, 'lib');
+    fs.mkdirSync(rdLibDir, { recursive: true });
+    for (const candidateDir of ['/lib/x86_64-linux-gnu', '/usr/lib/x86_64-linux-gnu', '/usr/lib64', '/usr/lib']) {
+      const ssl = path.join(candidateDir, 'libssl.so.3');
+      const cryptoLib = path.join(candidateDir, 'libcrypto.so.3');
+      if (fs.existsSync(ssl) && fs.existsSync(cryptoLib)) {
+        fs.copyFileSync(fs.realpathSync(ssl), path.join(rdLibDir, 'libssl.so.3'));
+        fs.copyFileSync(fs.realpathSync(cryptoLib), path.join(rdLibDir, 'libcrypto.so.3'));
+        fs.chmodSync(path.join(rdLibDir, 'libssl.so.3'), 0o755);
+        fs.chmodSync(path.join(rdLibDir, 'libcrypto.so.3'), 0o755);
+        break;
+      }
+    }
   }
 
   // 3. ClickHouse 26.1.3.52 static binary

@@ -1,11 +1,11 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import type { Subprocess } from 'bun';
 import {
-  buildCleanChildEnv,
+  FatalStartupError,
   pipeProcessLogs,
-  resolveBunExecutable,
   type RuntimePaths,
   stopSubprocess,
   waitFor,
@@ -125,9 +125,11 @@ export async function startPostgres(
       '-c',
       'listen_addresses=',
       '-c',
-      'shared_buffers=64MB',
+      'dynamic_shared_memory_type=mmap',
       '-c',
-      'max_connections=60',
+      'shared_buffers=32MB',
+      '-c',
+      'max_connections=40',
       '-c',
       'log_min_messages=warning',
     ],
@@ -138,13 +140,17 @@ export async function startPostgres(
     }
   );
 
-  pipeProcessLogs('postgres', proc, { logStdout: false });
+  const getLogs = pipeProcessLogs('postgres', proc, { logStdout: false });
 
   await waitFor(
     'PostgreSQL AF_UNIX socket',
     async () => {
       if (proc.exitCode !== null) {
-        throw new Error(`postgres exited early with code ${proc.exitCode}`);
+        await Bun.sleep(50);
+        const tail = getLogs();
+        throw new FatalStartupError(
+          `postgres exited early with code ${proc.exitCode}${tail ? `\n${tail}` : ''}`
+        );
       }
       if (!fs.existsSync(pgSocketFile)) {
         return false;
@@ -158,50 +164,19 @@ export async function startPostgres(
   // Use the default `postgres` database created by initdb (same as upstream docker-compose.yml)
   const databaseUrl = `postgresql://postgres@localhost/postgres?host=${encodeURIComponent(
     paths.socketsDir
-  )}&schema=public`;
+  )}&schema=public&sslmode=disable&connection_limit=10`;
 
-  // Run Prisma migrations cleanly using bundled Prisma CLI + Bun
+  // Apply Prisma SQL migrations directly over AF_UNIX via built-in Bun.SQL
+  // (avoids Prisma CLI's 4.8 GB WebAssembly memory reservation inside Dopame OS cgroups)
   onStatus?.('Running PostgreSQL Prisma migrations...');
-  const prismaEntry = path.join(
-    paths.prismaCliDir,
-    'node_modules',
-    'prisma',
-    'build',
-    'index.js'
-  );
-  const schemaPath = path.join(
+  const migrationsRoot = path.join(
     paths.openpanelDir,
     'packages',
     'db',
     'prisma',
-    'schema.prisma'
+    'migrations'
   );
-  const migrateRes = Bun.spawnSync(
-    [
-      resolveBunExecutable(),
-      prismaEntry,
-      'migrate',
-      'deploy',
-      '--schema',
-      schemaPath,
-    ],
-    {
-      cwd: path.join(paths.openpanelDir, 'packages', 'db'),
-      env: {
-        ...buildCleanChildEnv(),
-        DATABASE_URL: databaseUrl,
-        DATABASE_URL_DIRECT: databaseUrl,
-        PRISMA_HIDE_UPDATE_MESSAGE: '1',
-      },
-      stdout: 'pipe',
-      stderr: 'pipe',
-    }
-  );
-  if (migrateRes.exitCode !== 0) {
-    throw new Error(
-      `Prisma migrate deploy failed (${migrateRes.exitCode}): ${migrateRes.stderr.toString()}\n${migrateRes.stdout.toString()}`
-    );
-  }
+  await applyPrismaSqlMigrations(pgSocketFile, migrationsRoot);
 
   return {
     databaseUrl,
@@ -209,4 +184,54 @@ export async function startPostgres(
     pid: proc.pid,
     stop: () => stopSubprocess(proc, 4000),
   };
+}
+
+async function applyPrismaSqlMigrations(
+  pgSocketFile: string,
+  migrationsRoot: string
+): Promise<void> {
+  if (!fs.existsSync(migrationsRoot)) {
+    throw new Error(`Migrations directory not found at ${migrationsRoot}`);
+  }
+  const sql = new Bun.SQL({
+    hostname: pgSocketFile,
+    username: 'postgres',
+    database: 'postgres',
+    max: 1,
+  });
+  try {
+    await sql.unsafe(`CREATE TABLE IF NOT EXISTS "_prisma_migrations" (
+      "id" VARCHAR(36) PRIMARY KEY NOT NULL,
+      "checksum" VARCHAR(64) NOT NULL,
+      "finished_at" TIMESTAMPTZ,
+      "migration_name" VARCHAR(255) NOT NULL,
+      "logs" TEXT,
+      "rolled_back_at" TIMESTAMPTZ,
+      "started_at" TIMESTAMPTZ NOT NULL DEFAULT now(),
+      "applied_steps_count" INTEGER NOT NULL DEFAULT 0
+    );`);
+
+    const existingRows = (await sql.unsafe(
+      `SELECT "migration_name" FROM "_prisma_migrations" WHERE "finished_at" IS NOT NULL AND "rolled_back_at" IS NULL`
+    )) as Array<{ migration_name: string }>;
+    const applied = new Set(existingRows.map((r) => r.migration_name));
+
+    const dirs = fs
+      .readdirSync(migrationsRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort((a, b) => a.localeCompare(b));
+
+    for (const name of dirs) {
+      if (applied.has(name)) continue;
+      const sqlFile = path.join(migrationsRoot, name, 'migration.sql');
+      if (!fs.existsSync(sqlFile)) continue;
+      const content = fs.readFileSync(sqlFile, 'utf-8');
+      const checksum = crypto.createHash('sha256').update(content).digest('hex');
+      await sql.unsafe(content);
+      await sql`INSERT INTO "_prisma_migrations" ("id", "checksum", "finished_at", "migration_name", "applied_steps_count") VALUES (${crypto.randomUUID()}, ${checksum}, now(), ${name}, 1)`;
+    }
+  } finally {
+    await sql.close();
+  }
 }

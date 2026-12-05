@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Subprocess } from 'bun';
 import {
+  FatalStartupError,
   pipeProcessLogs,
   type RuntimePaths,
   stopSubprocess,
@@ -70,13 +71,17 @@ export async function startRedis(
     }
   );
 
-  pipeProcessLogs('redis', proc, { logStdout: false });
+  const getLogs = pipeProcessLogs('redis', proc, { logStdout: false });
 
   await waitFor(
     'Redis AF_UNIX socket',
     async () => {
       if (proc.exitCode !== null) {
-        throw new Error(`redis-server exited early with code ${proc.exitCode}`);
+        await Bun.sleep(50);
+        const tail = getLogs();
+        throw new FatalStartupError(
+          `redis-server exited early with code ${proc.exitCode}${tail ? `\n${tail}` : ''}`
+        );
       }
       if (!fs.existsSync(socketPath)) {
         return false;

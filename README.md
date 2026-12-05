@@ -34,31 +34,30 @@
 
 ### 适配层（`src/` 与 `scripts/`）
 
-- `src/server.ts`：主后端入口（监听 `PORT=3000`，由 Dopame `acdev 1.2.3` 运行时自动改写为 `$ACDE_APP_SOCKETS/3000.sock`，配置 `lifetime: "app"` 保证刷新、跳转与多窗口复用同一后端），负责：
-  - 首次启动展示实时进度页，后台并行拉起 PostgreSQL、Redis、ClickHouse 与迁移；
-  - 同一应用内拉起并守护 `api`、`worker`、`dashboard` 三个 OpenPanel 进程；
-  - 同源反向代理（`/_api/*` 含 HTTP 与 `/_api/live/*` WebSocket 转发到 `api`，`/testbed` 提供内置 SDK 测试页，`/studio` 提供扩展工具箱，其余路径转发到 `dashboard` 并自动注入 `/_acde/overlay.js`）；
+- `src/server.ts`：主后端入口（监听 `PORT=3000`，由 Dopame `acdev 1.2.3` 运行时自动改写为 `$ACDE_APP_SOCKETS/3000.sock`，配置 `lifetime: "app"`），负责：
+  - 首次启动展示实时进度页（通过 `/proc/self/mountinfo` 自动绕开 `bwrap` `tmpfs` 内存盘，将运行时解压到真实持久化磁盘并顺序解压显示 `(1/6)...(6/6)` 进度），后台拉起 PostgreSQL（原生 `Bun.SQL` 执行 166 条迁移，零 Wasm 内存开销）、Redis（纯 glibc 编译版）、ClickHouse（适配沙箱 `pids.max` 线程池配额）；
+  - 同一应用内拉起并守护 `api + worker`（统一 `ROLE=all` 进程，节省 ~350 MB 内存与双倍启动耗时）与 `dashboard` 进程；
+  - 同源反向代理（`/_api/*` 含 HTTP、Origin 归一化与 `/_api/live/*` WebSocket 转发到后端，`/testbed` 提供内置 SDK 测试页，`/studio` 提供扩展工具箱，其余路径转发到 `dashboard` 并自动注入 `/_acde/overlay.js` 且将前端硬跳转改写为原地软导航以避免 `acdes 1.2.3` 触发 `SIGTERM`）；
   - 收到 `SIGTERM`/`SIGINT` 时优雅停止所有子进程与随包数据库服务。
 - `src/testbed.ts`：内置 SDK 测试页（`/testbed`），内嵌官方 `op1.js`（`/_op-sdk/op1.js`），支持自动读取当前登录用户的项目与 `clientId`、上报页面访问、自定义事件、两步漏斗事件、用户画像 `identify` / `increment` 以及实时上报日志。
 - `src/studio.ts` & `src/features/*`：Dopame 扩展工具箱（`/studio`），实现 4 项原项目 UI 未提供的新功能（实时埋点抓包与重放、可视化场景数据模拟器、ClickHouse 只读 SQL 探索器、多格式离线分析报告导出）。
-- `src/actions-api.ts` & `src/dopame-overlay.ts`：提供浮层工具栏（快捷跳转 SDK 测试页与扩展工具箱、应用内打开链接对话框、随包服务健康监控面板）以及 7 个 `acde:actions` 总管调用处理器。
-- `scripts/prepare-runtime.ts`：可复现构建脚本，校验 SHA-256 并下载打包 Linux x86_64 的 PostgreSQL 16.4.0、Redis 7.2.5、ClickHouse 26.1.3.52，应用 `patches/*.patch` 并构建 OpenPanel 后端/前端后封装为 6 个常规 `.tar.gz` 归档与 `manifest.json` 写入 `runtime/`（体积更小、零断链，首次启动时自动并发解压到 `$ACDE_APP_DATA/.runtime/<buildId>/`，后续启动直接复用）。
+- `src/actions-api.ts` & `src/dopame-overlay.ts`：提供顶部桌面导航栏（快捷切换概览/实时/仪表盘/画像/事件、页内弹层打开 SDK 测试页与扩展工具箱、应用内打开链接、随包服务健康监控）、Dopame OS `acde-dom` 渲染与 Web Animations 兼容层、默认中文界面本地化以及 7 个 `acde:actions` 总管调用处理器。
+- `scripts/prepare-runtime.ts`：可复现构建脚本，校验 SHA-256 并下载/编译打包 Linux x86_64 的 PostgreSQL 16.4.0、纯 glibc Redis 7.2.5（附带 OpenSSL 3 兜底库供 Prisma 引擎使用）、ClickHouse 26.1.3.52，应用 `patches/*.patch` 并构建 OpenPanel 后端/前端后封装为 6 个常规 `.tar.gz` 归档与 `manifest.json` 写入 `runtime/`（体积更小、零断链，首次启动时顺序解压到真实磁盘持久化路径，后续启动直接复用）。
 
 ## 服务
 
-### 随包带的（全部运行在 Linux x86_64，数据落盘至 `$ACDE_APP_DATA`，不写安装目录）
+### 随包带的（全部运行在 Linux x86_64，数据落盘至真实持久化磁盘，不写安装目录或 `tmpfs`）
 
 | 服务 | 版本 | 通信方式 | 数据目录 |
 | --- | --- | --- | --- |
-| **PostgreSQL** | 16.4.0（portable amd64） | **AF_UNIX 套接字**：`$ACDE_APP_SOCKETS/.s.PGSQL.5432`（13 字节，`listen_addresses=''`） | `$ACDE_APP_DATA/pgdata` |
-| **Redis** | 7.2.5（amd64） | **AF_UNIX 套接字**：`$ACDE_APP_SOCKETS/redis.sock`（10 字节，`port 0`） | `$ACDE_APP_DATA/redisdata` |
-| **ClickHouse** | 26.1.3.52（static amd64） | **127.0.0.1 动态空闲端口**（仅绑定 `127.0.0.1`，启动时通过临时监听原子分配 3 个不冲突端口供 HTTP/TCP/Interserver 使用） | `$ACDE_APP_DATA/chdata` |
+| **PostgreSQL** | 16.4.0（portable amd64） | **AF_UNIX 套接字**：`$ACDE_APP_SOCKETS/.s.PGSQL.5432`（13 字节，`listen_addresses=''`，`dynamic_shared_memory_type=mmap`） | `<dataDir>/pgdata` |
+| **Redis** | 7.2.5（纯 glibc amd64） | **AF_UNIX 套接字**：`$ACDE_APP_SOCKETS/redis.sock`（10 字节，`port 0`） | `<dataDir>/redisdata` |
+| **ClickHouse** | 26.1.3.52（static amd64） | **127.0.0.1 动态空闲端口**（仅绑定 `127.0.0.1`，启动时通过临时监听原子分配 3 个不冲突端口供 HTTP/TCP/Interserver 使用） | `<dataDir>/chdata` |
 
-### 应用内三个进程
+### 应用内进程
 
-- `api`（`ROLE=api`）：HTTP + tRPC + better-auth + `/track` + `/live/*` WebSocket，绑定 `127.0.0.1` 动态空闲端口，由网关按 `/_api/*` 同源代理。
-- `worker`（`ROLE=worker`）：自动执行 ClickHouse 代码迁移、消费 Redis 事件队列、运行 BullMQ 与缓冲刷盘任务，绑定 `127.0.0.1` 动态空闲端口。
-- `dashboard`（TanStack Start Nitro Bun 独立服务）：SSR + 控制台前端，绑定 `127.0.0.1` 动态空闲端口，通过 `API_URL=http://acde.local/_api`（浏览器端同源）和 `API_URL_SSR=http://127.0.0.1:<apiPort>`（SSR 服务端）与 `api` 通信。
+- `api + worker`（`ROLE=all`）：单进程统一承载 HTTP + tRPC + better-auth + `/track` + `/live/*` WebSocket 与 ClickHouse 代码迁移、Redis 事件队列消费、BullMQ 与缓冲刷盘任务，绑定 `127.0.0.1` 动态空闲端口，由网关按 `/_api/*` 同源代理。
+- `dashboard`（TanStack Start Nitro Bun 独立服务）：SSR + 控制台前端，绑定 `127.0.0.1` 动态空闲端口，通过 `API_URL=http://acde.local/_api`（浏览器端同源）和 `API_URL_SSR=http://127.0.0.1:<apiPort>`（SSR 服务端）与后端通信。
 
 ### 现场安装的
 
@@ -152,3 +151,4 @@ acdev build
 ## AI 工具
 
 - Claude Code（架构调研、补丁编写、适配层开发、端到端自动化验证）
+- Antigravity（Dopame OS 1.2.3 真机沙箱适配、纯 glibc Redis 编译、原生 Bun.SQL 迁移、软路由与 acde-dom UI 兼容修复）

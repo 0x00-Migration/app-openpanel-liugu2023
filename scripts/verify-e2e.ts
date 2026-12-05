@@ -89,6 +89,7 @@ async function startServer(): Promise<{ proc: Subprocess; status: any }> {
     env: {
       ...process.env,
       OPENPANEL_RUNTIME_DIR: RUNTIME_DIR,
+      OPENPANEL_DATA_DIR: DATA_DIR,
       ACDE_APP_DATA: DATA_DIR,
       ACDE_APP_SOCKETS: SOCK_DIR,
       PORT: String(PORT),
